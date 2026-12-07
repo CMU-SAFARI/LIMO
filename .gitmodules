@@ -1,0 +1,23 @@
+# Submodules of the imported simulators, hoisted from ChampSim/.gitmodules and
+# scarab/.gitmodules (git only reads .gitmodules at the repository root).
+[submodule "ChampSim/vcpkg"]
+	path = ChampSim/vcpkg
+	url = https://github.com/Microsoft/vcpkg.git
+[submodule "scarab/src/deps/mbuild"]
+	path = scarab/src/deps/mbuild
+	url = https://github.com/intelxed/mbuild.git
+[submodule "scarab/src/deps/xed"]
+	path = scarab/src/deps/xed
+	url = https://github.com/intelxed/xed.git
+[submodule "scarab/src/deps/dynamorio"]
+	path = scarab/src/deps/dynamorio
+	url = https://github.com/DynamoRIO/dynamorio.git
+[submodule "scarab/src/deps/ramulator2"]
+	path = scarab/src/deps/ramulator2
+	url = https://github.com/CMU-SAFARI/ramulator2.git
+[submodule "scarab/src/deps/yaml-cpp"]
+	path = scarab/src/deps/yaml-cpp
+	url = https://github.com/jbeder/yaml-cpp.git
+[submodule "scarab/src/deps/fmt"]
+	path = scarab/src/deps/fmt
+	url = https://github.com/fmtlib/fmt.git
