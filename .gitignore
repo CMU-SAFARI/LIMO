@@ -1,0 +1,20 @@
+# The simulators' own build outputs are ignored by ChampSim/.gitignore and scarab/.gitignore.
+
+# The traces, downloaded from Hugging Face (README.md, "Obtaining Traces"), or a symbolic link to them
+/traces
+
+# What scripts/limo.py writes, one folder per figure
+/results
+
+# The toolchain and tools scripts/setup.sh installs
+/tools
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

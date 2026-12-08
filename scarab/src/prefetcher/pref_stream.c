@@ -128,6 +128,35 @@ void pref_stream_init(HWP* hwp) {
   }
 }
 
+/* Online tuner (tuning/tuning.cc): core proc_id's stream aggressiveness, in every
+   configured training level's instance. num_tosend and distance are latched from
+   STREAM_PREFETCH_N and STREAM_LENGTH at init and read when training; with throttling off
+   (PREF_THROTTLE_ON, PREF_THROTTLEFB_ON) nothing else writes them. */
+Flag pref_stream_get_aggr(uns proc_id, uns* num_tosend, uns* distance) {
+  Pref_Stream* levels[] = {stream_prefetchers_array.pref_stream_core_dcache,
+                           stream_prefetchers_array.pref_stream_core_umlc, stream_prefetchers_array.pref_stream_core_ul1};
+  for (uns i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+    if (levels[i]) {
+      *num_tosend = levels[i][proc_id].num_tosend;
+      *distance = levels[i][proc_id].distance;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+void pref_stream_set_aggr(uns proc_id, uns num_tosend, uns distance) {
+  ASSERT(proc_id, num_tosend > 0 && distance > 0);
+  Pref_Stream* levels[] = {stream_prefetchers_array.pref_stream_core_dcache,
+                           stream_prefetchers_array.pref_stream_core_umlc, stream_prefetchers_array.pref_stream_core_ul1};
+  for (uns i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+    if (levels[i]) {
+      levels[i][proc_id].num_tosend = num_tosend;
+      levels[i][proc_id].distance = distance;
+    }
+  }
+}
+
 void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
   uns8 proc_id;
   for (proc_id = 0; proc_id < NUM_CORES; proc_id++) {

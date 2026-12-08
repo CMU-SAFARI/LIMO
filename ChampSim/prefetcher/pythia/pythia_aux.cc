@@ -5,6 +5,7 @@
 // Description      : Implements Pythia prefectcher (Bera+, MICRO'21)
 //=======================================================================================//
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 
@@ -21,6 +22,12 @@ void pythia::init_knobs()
   assert(Actions.size() == PYTHIA::actions.size());
   assert(Actions.size() <= PYTHIA::max_actions);
   assert(PYTHIA::last_pref_offset_conf_thresholds.size() == PYTHIA::dyn_degrees_type2.size() - 1);
+
+  rewards[RewardType::correct_timely] = {PYTHIA::reward_correct_timely, PYTHIA::reward_hbw_correct_timely};
+  rewards[RewardType::correct_untimely] = {PYTHIA::reward_correct_untimely, PYTHIA::reward_hbw_correct_untimely};
+  rewards[RewardType::incorrect] = {PYTHIA::reward_incorrect, PYTHIA::reward_hbw_incorrect};
+  rewards[RewardType::none] = {PYTHIA::reward_none, PYTHIA::reward_hbw_none};
+  rewards[RewardType::out_of_bounds] = {PYTHIA::reward_out_of_bounds, PYTHIA::reward_hbw_out_of_bounds};
 }
 
 void pythia::update_global_state(uint64_t pc, uint64_t page, uint32_t offset, uint64_t address) { /* @rbera TODO: implement */ }
@@ -87,7 +94,8 @@ uint32_t pythia::predict(uint64_t base_address, uint64_t page, uint32_t offset, 
   uint64_t addr = 0xdeadbeef;
   Scooby_PTEntry* ptentry = NULL;
   int32_t predicted_offset = 0;
-  if (Actions[action_index] != 0) {
+  // A degree of 0 (from a negative degree_offset) takes the no-prefetch path
+  if (Actions[action_index] != 0 && pref_degree >= 1) {
     predicted_offset = (int32_t)offset + Actions[action_index];
     if (predicted_offset >= 0 && predicted_offset < 64) /* falls within the page */
     {
@@ -123,7 +131,7 @@ uint32_t pythia::predict(uint64_t base_address, uint64_t page, uint32_t offset, 
     }
   } else {
     MYLOG("no prefecth");
-    /* agent decided not to prefetch */
+    /* agent decided not to prefetch, or the degree is 0 */
     addr = 0xdeadbeef;
     /* track no prefetch */
     track(addr, state, action_index, &ptentry);
@@ -226,7 +234,7 @@ uint32_t pythia::get_dyn_pref_degree(float max_to_avg_q_ratio, uint64_t page, in
     }
   }
 
-  return degree;
+  return static_cast<uint32_t>(std::clamp(static_cast<int32_t>(degree) + degree_offset, 0, static_cast<int32_t>(PYTHIA::max_degree)));
 }
 
 //----------------------------------------------------//
@@ -389,16 +397,8 @@ int32_t pythia::compute_reward(Scooby_PTEntry* ptentry, RewardType type)
 
   stats.reward.compute_reward.dist[type][high_bw]++;
 
-  if (type == RewardType::correct_timely) {
-    reward = high_bw ? PYTHIA::reward_hbw_correct_timely : PYTHIA::reward_correct_timely;
-  } else if (type == RewardType::correct_untimely) {
-    reward = high_bw ? PYTHIA::reward_hbw_correct_untimely : PYTHIA::reward_correct_untimely;
-  } else if (type == RewardType::incorrect) {
-    reward = high_bw ? PYTHIA::reward_hbw_incorrect : PYTHIA::reward_incorrect;
-  } else if (type == RewardType::none) {
-    reward = high_bw ? PYTHIA::reward_hbw_none : PYTHIA::reward_none;
-  } else if (type == RewardType::out_of_bounds) {
-    reward = high_bw ? PYTHIA::reward_hbw_out_of_bounds : PYTHIA::reward_out_of_bounds;
+  if (type >= RewardType::none && type < RewardType::num_rewards) {
+    reward = rewards[type][high_bw];
   } else {
     std::cout << "Invalid reward type found " << type << std::endl;
     assert(false);

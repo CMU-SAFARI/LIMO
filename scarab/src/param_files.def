@@ -32,6 +32,7 @@
 #include "memory/memory.param.def"
 #include "ramulator.param.def"
 #include "dvfs/dvfs.param.def"
+#include "tuning/tuning.param.def"
 #include "core.param.def"
 #include "debug/debug.param.def"
 #include "bp/bp.param.def"

@@ -77,6 +77,12 @@ class channel
     uint32_t pf_metadata = 0;
     std::vector<uint64_t> instr_depend_on_me{};
 
+    // Set only under a PADC DRAM scheduler (inc/padc.h). `dropped`: the memory
+    // controller gave up on this prefetch, so there is no data to fill.
+    // `dram_pf_cpu`: DRAM served this as a prefetch issued by that core.
+    bool dropped = false;
+    uint32_t dram_pf_cpu = std::numeric_limits<uint32_t>::max();
+
     response(champsim::address addr, champsim::address v_addr, champsim::address data_, uint32_t pf_meta, std::vector<uint64_t> deps)
         : address(addr), v_address(v_addr), data(data_), pf_metadata(pf_meta), instr_depend_on_me(deps)
     {

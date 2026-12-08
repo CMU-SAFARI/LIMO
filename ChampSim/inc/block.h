@@ -17,6 +17,9 @@
 #ifndef BLOCK_H
 #define BLOCK_H
 
+#include <cstdint>
+#include <limits>
+
 #include "champsim.h"
 
 namespace champsim
@@ -31,6 +34,10 @@ struct cache_block {
   champsim::address data{};
 
   uint32_t pf_metadata = 0;
+
+  // PADC accounting: the core whose prefetch DRAM delivered into this line,
+  // until a demand uses it. Max when not tracked.
+  uint32_t dram_pf_cpu = std::numeric_limits<uint32_t>::max();
 };
 } // namespace champsim
 

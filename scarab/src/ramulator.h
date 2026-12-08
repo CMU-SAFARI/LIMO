@@ -72,6 +72,21 @@ EXTERNC int ramulator_get_num_chips();
 EXTERNC int ramulator_get_chip_row_buffer_size();
 
 EXTERNC Mem_Req* ramulator_search_queue(long phys_addr, Mem_Req_Type type);
+
+/* Prefetch-Aware DRAM Controller (padc.h) accuracy hooks from the caches: a demand joined
+   req, which may have entered DRAM as a prefetch (req->padc_pf); a demand used a line such
+   a prefetch of core proc_id filled. Both are no-ops unless the policy is PADC or PADC_APS. */
+EXTERNC void ramulator_padc_demand_joined(Mem_Req* req);
+EXTERNC void ramulator_padc_line_used(uns proc_id);
+
+/* PADC knobs for the online tuner: on = PADC or PADC_APS scheduling, drops = PADC.
+   The promotion threshold is clamped to [0, 1], the drop-threshold scale to >= 0. */
+EXTERNC int ramulator_padc_on();
+EXTERNC int ramulator_padc_drops();
+EXTERNC double ramulator_padc_get_promotion_threshold();
+EXTERNC void ramulator_padc_set_promotion_threshold(double value);
+EXTERNC double ramulator_padc_get_drop_scale();
+EXTERNC void ramulator_padc_set_drop_scale(double value);
 #undef EXTERNC
 
 #endif  // __RAMULATOR_H__

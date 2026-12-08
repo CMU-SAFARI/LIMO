@@ -1,0 +1,9 @@
+{
+  "algorithm": "hillclimb",
+  "epoch_cycles": 500000,
+  "hillclimb": { "step": 1, "accept_margin": 0 },
+  "params": [
+    { "module": "stream", "name": "level", "values": [1, 2, 3, 4, 5] },
+    { "module": "dvfs", "name": "freq_ghz", "values": [2.4, 2.8, 3.2, 3.6, 4.0] }
+  ]
+}

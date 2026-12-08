@@ -21,6 +21,7 @@
 #include <cmath>
 #include <iomanip>
 #include <numeric>
+#include <utility>
 #include <fmt/core.h>
 
 #include "bandwidth.h"
@@ -28,6 +29,7 @@
 #include "chrono.h"
 #include "deadlock.h"
 #include "instruction.h"
+#include "padc.h"
 #include "util/algorithm.h"
 #include "util/bits.h"
 #include "util/span.h"
@@ -124,6 +126,7 @@ CACHE::mshr_type CACHE::mshr_type::merge(mshr_type predecessor, mshr_type succes
   retval.instr_depend_on_me = merged_instr;
   retval.to_return = merged_return;
   retval.data_promise = predecessor.data_promise;
+  retval.dram_pf_cpu = predecessor.dram_pf_cpu;
 
   if constexpr (champsim::debug_print) {
     if (successor.type == access_type::PREFETCH) {
@@ -150,6 +153,9 @@ auto CACHE::fill_block(mshr_type mshr, uint32_t metadata) -> BLOCK
   to_fill.v_address = mshr.v_address;
   to_fill.data = mshr.data_promise->data;
   to_fill.pf_metadata = metadata;
+  if (mshr.prefetch_from_this && mshr.type == access_type::PREFETCH) {
+    to_fill.dram_pf_cpu = mshr.dram_pf_cpu;
+  }
 
   return to_fill;
 }
@@ -247,12 +253,25 @@ bool CACHE::handle_fill(const mshr_type& fill_mshr)
     *way = fill_block(fill_mshr, metadata_thru);
   }
 
+  // PADC accounting for a line DRAM served as a prefetch: a demand that joined
+  // the miss here uses it now; this level's own prefetch keeps the tag in the
+  // block (fill_block) until a demand hits it; otherwise the tag goes up.
+  auto dram_pf_cpu = fill_mshr.dram_pf_cpu;
+  if (dram_pf_cpu != champsim::padc::no_core && fill_mshr.type != access_type::PREFETCH) {
+    champsim::padc::prefetch_used(dram_pf_cpu);
+    dram_pf_cpu = champsim::padc::no_core;
+  }
+  if (way != set_end && fill_mshr.prefetch_from_this && fill_mshr.type == access_type::PREFETCH) {
+    dram_pf_cpu = champsim::padc::no_core;
+  }
+
   // COLLECT STATS
   if (fill_mshr.type != access_type::PREFETCH)
     sim_stats.total_miss_latency_cycles += (current_time - (fill_mshr.time_enqueued + clock_period)) / clock_period;
   sim_stats.mshr_return.increment(std::pair{fill_mshr.type, fill_mshr.cpu});
 
   response_type response{fill_mshr.address, fill_mshr.v_address, fill_mshr.data_promise->data, metadata_thru, fill_mshr.instr_depend_on_me};
+  response.dram_pf_cpu = dram_pf_cpu;
   for (auto* ret : fill_mshr.to_return) {
     ret->push_back(response);
   }
@@ -290,6 +309,11 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
     response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me};
+    // PADC accounting: an upper level's prefetch takes over a line DRAM served as a
+    // prefetch, so the tag moves up with the data until a demand uses it there
+    if (useful_prefetch && handle_pkt.type == access_type::PREFETCH && !std::empty(handle_pkt.to_return)) {
+      response.dram_pf_cpu = std::exchange(way->dram_pf_cpu, champsim::padc::no_core);
+    }
     for (auto* ret : handle_pkt.to_return) {
       ret->push_back(response);
     }
@@ -300,6 +324,10 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
     if (useful_prefetch) {
       ++sim_stats.pf_useful;
       way->prefetch = false;
+      if (way->dram_pf_cpu != champsim::padc::no_core && handle_pkt.type != access_type::PREFETCH) {
+        champsim::padc::prefetch_used(way->dram_pf_cpu);
+      }
+      way->dram_pf_cpu = champsim::padc::no_core;
     }
   }
 
@@ -356,6 +384,7 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
       if (mshr_entry->prefetch_from_this) {
         ++sim_stats.pf_useful;
       }
+      champsim::padc::demand_merged(handle_pkt.address);
     }
 
     // COLLECT STATS
@@ -445,6 +474,11 @@ long CACHE::operate()
   std::for_each(std::cbegin(lower_level->returned), std::cend(lower_level->returned), [this](const auto& pkt) { this->finish_packet(pkt); });
   progress += std::distance(std::cbegin(lower_level->returned), std::cend(lower_level->returned));
   lower_level->returned.clear();
+
+  // Re-request demands whose prefetch the memory controller dropped
+  auto reissued_end = std::find_if_not(std::cbegin(pending_reissue), std::cend(pending_reissue), [this](const auto& pkt) { return this->lower_level->add_rq(pkt); });
+  progress += std::distance(std::cbegin(pending_reissue), reissued_end);
+  pending_reissue.erase(std::cbegin(pending_reissue), reissued_end);
 
   // Finish translations
   if (lower_translate != nullptr) {
@@ -633,7 +667,34 @@ void CACHE::finish_packet(const response_type& packet)
     assert(0);
   }
 
+  if (packet.dropped) {
+    if (mshr_entry->type == access_type::PREFETCH) {
+      // Nothing to fill: release the miss and pass the drop to whoever joined it
+      for (auto* ret : mshr_entry->to_return) {
+        ret->push_back(packet);
+      }
+      MSHR.erase(mshr_entry);
+    } else {
+      // A demand joined after the memory controller gave up on the prefetch
+      request_type demand;
+      demand.asid[0] = mshr_entry->asid[0];
+      demand.asid[1] = mshr_entry->asid[1];
+      demand.type = (mshr_entry->type == access_type::WRITE) ? access_type::RFO : mshr_entry->type;
+      demand.pf_metadata = packet.pf_metadata;
+      demand.cpu = mshr_entry->cpu;
+      demand.address = mshr_entry->address;
+      demand.v_address = mshr_entry->v_address;
+      demand.instr_id = mshr_entry->instr_id;
+      demand.ip = mshr_entry->ip;
+      demand.is_instr = mshr_entry->is_instr;
+      demand.instr_depend_on_me = mshr_entry->instr_depend_on_me;
+      pending_reissue.push_back(std::move(demand));
+    }
+    return;
+  }
+
   // MSHR holds the most updated information about this request
+  mshr_entry->dram_pf_cpu = packet.dram_pf_cpu;
   mshr_type::returned_value finished_value{packet.data, packet.pf_metadata};
   mshr_entry->data_promise = champsim::waitable{finished_value, current_time + (warmup ? champsim::chrono::clock::duration{} : FILL_LATENCY)};
   if constexpr (champsim::debug_print) {

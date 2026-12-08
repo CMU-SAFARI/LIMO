@@ -28,6 +28,7 @@
 #include "operable.h"
 #include "phase_info.h"
 #include "tracereader.h"
+#include "tuning.h"
 
 constexpr int DEADLOCK_CYCLE{1000000};
 
@@ -48,6 +49,7 @@ long do_cycle(environment& env, std::vector<tracereader>& traces, std::vector<st
   for (champsim::operable& op : operables) {
     progress += op.operate_on(global_clock);
   }
+  champsim::tuning::tick();
 
   // Read from trace
   for (O3_CPU& cpu : env.cpu_view()) {
@@ -201,6 +203,7 @@ std::vector<phase_stats> main(environment& env, std::vector<phase_info>& phases,
   for (champsim::operable& op : env.operable_view()) {
     op.initialize();
   }
+  champsim::tuning::check_fixed();
 
   champsim::chrono::clock global_clock;
   std::vector<phase_stats> results;

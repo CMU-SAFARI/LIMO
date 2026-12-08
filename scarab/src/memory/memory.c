@@ -764,7 +764,7 @@ static void mem_level_done(Mem_Req* req, Mshr* mshr) {
   mshr_remove(mshr, req);
   Mshr_Line* line = mshr_line(mshr, req->addr);
   if (line && !mshr_line_fill_rdy(line))
-    mshr_line_ready(mshr, line, cycle_count + 1);
+    mshr_line_ready(mshr, line, freq_cycle_count(FREQ_DOMAIN_L1) + 1);
 }
 
 /**************************************************************************************/
@@ -943,11 +943,17 @@ void update_memory() {
 
     mem_process_lookups(&mem->mlc_mshr);
     mem_process_lookups(&mem->mlc_wb);
-    for (uns proc_id = 0; proc_id < NUM_CORES; proc_id++) {
+    /* The cores' misses go to the shared MLC in turn, a different core first each cycle. In a fixed order,
+       core 0 took every MLC entry that freed while its misses kept coming, and core 3 waited past the
+       frontend's 1,000,000-cycle no-progress watchdog. One core: the same order as before. */
+    static uns first_core = 0;
+    for (uns k = 0; k < NUM_CORES; k++) {
+      uns proc_id = (first_core + k) % NUM_CORES;
       mem_process_lookups(&mem->uncores[proc_id].dcache_mshr);
       mem_process_lookups(&mem->uncores[proc_id].icache_mshr);
       mem_process_lookups(&mem->uncores[proc_id].dcache_wb);
     }
+    first_core = (first_core + 1) % NUM_CORES;
     /* After the demand passes and in their frequency domain, so a bank a demand took
        this cycle refuses the prefetch. */
     pref_update_levels();
@@ -1022,6 +1028,54 @@ static inline Flag fill_inserts_at_dcache(Mem_Req* req) {
 }
 
 /**************************************************************************************/
+/* PADC (padc.h) */
+
+/* The P bit of a DRAM-served prefetch goes on its line at one level, the highest its fill
+   inserts it into, so that a demand use counts once: the dcache through done_func, the
+   MLC when the request waits in the MLC's file, else the LLC. */
+Flag mem_padc_tags_line(Mem_Req* req, Destination level) {
+  if (!req->padc_pf || req->padc_used)
+    return FALSE;
+  Destination top = DEST_L1;
+  if (fill_inserts_at_dcache(req))
+    top = DEST_DCACHE;
+  else if (MLC_PRESENT && fill_inserts_at_mlc(req) && mshr_holds(&mem->mlc_mshr, req))
+    top = DEST_MLC;
+  return top == level;
+}
+
+/* APD can take back a prefetch in DRAM only if that loses nothing: no op or done_func
+   waits for it, no demand joined it, and it is the only request on its line in every file
+   that holds it, so no other request waits on its data. */
+Flag mem_padc_can_drop(Mem_Req* req) {
+  if (req->state != MRS_MEM_NEW || req->type != MRT_DPRF || !req->padc_pf || req->padc_used ||
+      req->demand_match_prefetch || req->op_count || req->done_func)
+    return FALSE;
+  for (Mshr_File file = 0; file < MSHR_NUM_FILES; file++) {
+    Mshr* mshr = mem_mshr(req->proc_id, file);
+    if (mshr_holds(mshr, req) && mshr_line_count(mshr_line(mshr, req->addr)) != 1)
+      return FALSE;
+  }
+  return TRUE;
+}
+
+/* APD dropped this prefetch before DRAM served it: it leaves every file that holds it and
+   is freed, as if never sent. The line is not filled, and a later demand misses and goes
+   to DRAM itself. */
+void mem_padc_drop_req(Mem_Req* req) {
+  ASSERT(req->proc_id, mem_padc_can_drop(req) && mshr_holds(&mem->l1_mshr, req));
+  for (Mshr_File file = 0; file < MSHR_NUM_FILES; file++) {
+    Mshr* mshr = mem_mshr(req->proc_id, file);
+    if (mshr_holds(mshr, req))
+      mshr_remove(mshr, req);
+  }
+  ASSERT(req->proc_id, mem->uncores[req->proc_id].num_outstanding_l1_misses > 0);
+  mem->uncores[req->proc_id].num_outstanding_l1_misses--;
+  STAT_EVENT(req->proc_id, PADC_PREF_DROPPED);
+  mem_free_req(req);
+}
+
+/**************************************************************************************/
 /* mem_process_l1_hit_access: */
 
 Flag mem_process_l1_hit_access(Mem_Req* req, Addr* line_addr, L1_Data* data, int lru_position) {
@@ -1039,6 +1093,11 @@ Flag mem_process_l1_hit_access(Mem_Req* req, Addr* line_addr, L1_Data* data, int
 
       if (L1_DYNAMIC_PARTITION_ENABLE && L1_DYNAMIC_PARTITION_POLICY == MARGINAL_UTIL) {
         ASSERT(data->proc_id, lru_position != -1);
+      }
+
+      if (data->padc_pf) {  // PADC: the first demand use of a DRAM-served prefetch
+        data->padc_pf = FALSE;
+        ramulator_padc_line_used(data->proc_id);
       }
 
       if (data->prefetch) {  // prefetch hit
@@ -1136,6 +1195,10 @@ Flag mem_process_mlc_hit_access(Mem_Req* req, Addr* line_addr, MLC_Data* data, i
 
     if (data) { /* not perfect mlc */
       if ((req->type == MRT_DFETCH) || (req->type == MRT_DSTORE) || (req->type == MRT_IFETCH)) {
+        if (data->padc_pf) {  // PADC: the first demand use of a DRAM-served prefetch
+          data->padc_pf = FALSE;
+          ramulator_padc_line_used(data->proc_id);
+        }
         if (data->prefetch) {  // prefetch hit
           DEBUG(req->proc_id, "%7lld mlc prefetch hit %d\n", cycle_count, (int)(req->addr));
           STAT_EVENT(req->proc_id, MLC_PREF_HIT);
@@ -1611,8 +1674,12 @@ static void mem_serve_from_wb(Mem_Req* req, Mshr* entering) {
   mem_free_req(wb);
   mshr_add(entering, req);
   req->state = MRS_WB_HIT_DONE;
-  req->rdy_cycle = cycle_count + 1;
-  mshr_line_ready(entering, mshr_line(entering, req->addr), cycle_count + 1);
+  /* In the uncore's cycles, as the fill walk reads them: new_mem_req calls this in a core's clock phase,
+     where cycle_count is the core's. A core faster than the uncore set its fill ahead of the uncore's count,
+     further ahead every cycle, and it and every request merged on the line waited until the frontend's
+     no-progress watchdog fired. Same count with one core. */
+  req->rdy_cycle = freq_cycle_count(FREQ_DOMAIN_L1) + 1;
+  mshr_line_ready(entering, mshr_line(entering, req->addr), freq_cycle_count(FREQ_DOMAIN_L1) + 1);
 }
 
 /**************************************************************************************/
@@ -2031,6 +2098,28 @@ static void mem_process_completed_reqs(void) {
   }
 }
 
+/* mem_dump_state: for a wedged core (the decoupled frontend's no-progress watchdog), its MSHR files and the
+   shared ones, the oldest lines of each, to stderr. */
+void mem_dump_state(uns proc_id) {
+  fprintf(stderr, "mem_dump_state: core %u cycle %llu, L1 cycle %llu, memory cycle %llu\n", proc_id,
+          (unsigned long long)freq_cycle_count(FREQ_DOMAIN_CORES[proc_id]),
+          (unsigned long long)freq_cycle_count(FREQ_DOMAIN_L1), (unsigned long long)freq_cycle_count(FREQ_DOMAIN_MEMORY));
+  Mshr* files[] = {&mem->uncores[proc_id].dcache_mshr, &mem->uncores[proc_id].icache_mshr,
+                   &mem->uncores[proc_id].dcache_wb, &mem->mlc_mshr, &mem->mlc_wb, &mem->l1_mshr, &mem->l1_wb};
+  for (uns f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+    Mshr* m = files[f];
+    fprintf(stderr, "  %s: %u of %u entries, %u pending fills\n", mshr_name(m), mshr_count(m), m->size, m->pending_fills);
+    uns k = 0;
+    for (Mshr_Line* line = mshr_first(m); line && k < 4; line = mshr_next(m, line), k++) {
+      Mem_Req* r = mshr_line_first(line);
+      fprintf(stderr, "    line rdy %llu fill_rdy %llu filled %d reqs %u; first: proc %u type %d state %d addr 0x%llx rdy_cycle %llu\n",
+              (unsigned long long)mshr_line_rdy(line), (unsigned long long)mshr_line_fill_rdy(line), mshr_line_filled(line),
+              mshr_line_count(line), r ? r->proc_id : 99, r ? (int)r->type : -1, r ? (int)r->state : -1,
+              r ? (unsigned long long)r->addr : 0ULL, r ? (unsigned long long)r->rdy_cycle : 0ULL);
+    }
+  }
+}
+
 /**************************************************************************************/
 /* scan_stores: */
 
@@ -2109,6 +2198,8 @@ static void mem_merge_at_level(Mshr* level, Mem_Req* req) {
                              fetcher->prefetcher_id);
     }
     fetcher->demand_match_prefetch = TRUE;
+    /* PADC: likewise for a prefetch DRAM saw */
+    ramulator_padc_demand_joined(fetcher);
   }
   fetcher->priority = MIN2(fetcher->priority, req->priority);
   mshr_add(level, req);
@@ -2153,6 +2244,11 @@ Flag mem_adjust_matching_request(Mem_Req* req, Mem_Req_Type type, Addr addr, uns
 
   mem_req_set_types(req, type);  // Update record of types that merged into this memreq
   type_added = TRUE;
+
+  /* PADC: a demand joining a prefetch DRAM saw makes it useful (and critical, if it is
+     still waiting there) */
+  if (mem_req_type_is_demand(type))
+    ramulator_padc_demand_joined(req);
 
   /* Adjust op related fields in the request */
   if (op) {
@@ -2350,12 +2446,15 @@ static void mem_init_new_req(Mem_Req* new_req, Mem_Req_Type type, uns8 proc_id, 
   new_req->type = type;
   new_req->types = 0;
   new_req->emitted_cycle = cycle_count;
+  /* In the uncore's cycles: icache_fill_line, from the fill walk, reads them against the uncore's count, and
+     new_mem_req runs in a core's clock phase. In the core's cycles, a core on another clock could fill in the
+     cycle it had emitted by the uncore's count, failing icache_fill_line's assertion. Same count with one core. */
   if (type == MRT_IFETCH) {
-    new_req->demand_icache_emitted_cycle = cycle_count;
+    new_req->demand_icache_emitted_cycle = freq_cycle_count(FREQ_DOMAIN_L1);
     new_req->fdip_emitted_cycle = 0;
   } else if (type == MRT_FDIPPRFON || type == MRT_FDIPPRFOFF || type == MRT_FDIPPRFALT) {
     new_req->demand_icache_emitted_cycle = 0;
-    new_req->fdip_emitted_cycle = cycle_count;
+    new_req->fdip_emitted_cycle = freq_cycle_count(FREQ_DOMAIN_L1);
   } else {
     new_req->demand_icache_emitted_cycle = 0;
     new_req->fdip_emitted_cycle = 0;
@@ -2401,6 +2500,9 @@ static void mem_init_new_req(Mem_Req* new_req, Mem_Req_Type type, uns8 proc_id, 
   new_req->unique_num = unique_num;  // this is for icache requests for now
   new_req->onpath_match_offpath = FALSE;
   new_req->demand_match_prefetch = FALSE;
+  new_req->padc_pf = FALSE;
+  new_req->padc_used = FALSE;
+  new_req->padc_slot = -1;
   new_req->dirty_l0 = op && op->uop->mem_type == MEM_ST && !op->off_path;
   new_req->wb_used_onpath = FALSE;
   new_req->mem_seq_num = 0;
@@ -2680,11 +2782,11 @@ Flag new_mem_req(Mem_Req_Type type, uns8 proc_id, Addr addr, uns size, uns delay
         break; /* a dcache miss is not tracked on the request */
       case DEST_MLC:
         new_req->mlc_miss = TRUE;
-        new_req->mlc_miss_cycle = cycle_count;
+        new_req->mlc_miss_cycle = freq_cycle_count(FREQ_DOMAIN_L1);  // the uncore's, as the fill reads it
         break;
       case DEST_L1:
         new_req->l1_miss = TRUE;
-        new_req->l1_miss_cycle = cycle_count;
+        new_req->l1_miss_cycle = freq_cycle_count(FREQ_DOMAIN_L1);  // the uncore's, as the fill reads it
         break;
       default:
         printf("%s: unexpected destination %d\n", __func__, destination);
@@ -2732,9 +2834,22 @@ static Flag new_mem_wb_req(Mshr* target, Mem_Req_Type type, uns8 proc_id, Addr a
           proc_id, get_proc_id_from_cmp_addr(addr));
 
   /* A line is written back once: until this writeback leaves the file, the line is
-     not in the cache to be dirtied and evicted again. */
-  ASSERTM(proc_id, !mshr_line(target, addr), "%s: a second writeback to line 0x%s\n", mshr_name(target),
-          hexstr64s(addr));
+     not in the cache to be dirtied and evicted again. The one exception is the dcache's
+     file, which both first-level caches write back into: a line that is fetched and also
+     loaded (code with data in it) is in the icache and in the dcache at once, and each
+     sends its copy down when it evicts it. If the first copy is still in the file, the
+     second joins it: the level below takes the line once, dirty if either copy is. */
+  Mshr_Line* pending = mshr_line(target, addr);
+  if (pending && target->file == MSHR_DCACHE_WB) {
+    Mem_Req* wb = mshr_line_first(pending);
+    ASSERT(proc_id, mshr_line_count(pending) == 1 && (wb->type == MRT_WB || wb->type == MRT_WB_NODIRTY));
+    if (type == MRT_WB)
+      wb->type = MRT_WB;
+    wb->wb_used_onpath |= used_onpath;
+    STAT_EVENT(proc_id, MEM_REQ_WB_JOINED);
+    return TRUE;
+  }
+  ASSERTM(proc_id, !pending, "%s: a second writeback to line 0x%s\n", mshr_name(target), hexstr64s(addr));
   if (mshr_full(target, addr)) {
     STAT_EVENT(proc_id, mem_reject_stat(target));
     return FALSE;
@@ -3144,6 +3259,7 @@ Flag l1_fill_line(Mem_Req* req) {
 
   // If demand matches prefetch, then it is already seen
   data->seen_prefetch = req->demand_match_prefetch;
+  data->padc_pf = mem_padc_tags_line(req, DEST_L1);
   data->prefetcher_id = req->prefetcher_id;
   data->pref_distance = req->pref_distance;
   data->pref_loadPC = req->pref_loadPC;
@@ -3426,6 +3542,7 @@ Flag mlc_fill_line(Mem_Req* req) {
 
   // If demand matches prefetch, then it is already seen
   data->seen_prefetch = req->demand_match_prefetch;
+  data->padc_pf = mem_padc_tags_line(req, DEST_MLC);
   data->prefetcher_id = req->prefetcher_id;
   data->pref_loadPC = req->pref_loadPC;
   data->global_hist = req->global_hist;
@@ -3678,6 +3795,7 @@ L1_Data* l1_pref_cache_access(Mem_Req* req) {
     data->dirty = FALSE;
     data->prefetch = TRUE;       // THIS IS A PREFETCH
     data->seen_prefetch = TRUE;  // Consider this as a prefetch hit by demand
+    data->padc_pf = FALSE;
     data->prefetcher_id = pref_data->prefetcher_id;
     data->pref_loadPC = pref_data->pref_loadPC;
     data->global_hist = pref_data->global_hist;

@@ -178,8 +178,10 @@ class Ramulator2Backend : public DramBackend {
       FATAL_ERROR(0, "ramulator2_config %s is not a file (no '/' or .yaml) and not a built-in config:%s\n",
                   RAMULATOR2_CONFIG, names.c_str());
     }
-    ASSERTM(0, !strcmp(RAMULATOR_SCHEDULING_POLICY, "FRFCFS"),
-            "Ramulator 2 implements FRFCFS only; ramulator_scheduling_policy is %s\n", RAMULATOR_SCHEDULING_POLICY);
+    padc_on = !strcmp(RAMULATOR_SCHEDULING_POLICY, "PADC") || !strcmp(RAMULATOR_SCHEDULING_POLICY, "PADC_APS");
+    ASSERTM(0, padc_on || !strcmp(RAMULATOR_SCHEDULING_POLICY, "FRFCFS"),
+            "Ramulator 2 schedules with FRFCFS, PADC or PADC_APS; ramulator_scheduling_policy is %s\n",
+            RAMULATOR_SCHEDULING_POLICY);
     try {
       init();
     } catch (const std::exception& e) {
@@ -195,7 +197,7 @@ class Ramulator2Backend : public DramBackend {
   /* A line is sent as `parts` transactions: one for DDR4/DDR5, two 32-byte ones for LPDDR5 and
      GDDR6. The channel mapper interleaves at the line size, so all of them go to the same channel
      and consecutive columns of one row. */
-  bool send(long addr, bool is_write, int proc_id) override {
+  bool send(long addr, bool is_write, int proc_id, int tag) override {
     long dram_addr = fold(addr);
 #ifndef NO_DEBUG
     count_collision(addr, dram_addr);
@@ -211,6 +213,7 @@ class Ramulator2Backend : public DramBackend {
                              is_write ? Ramulator::Request::Type::Write : Ramulator::Request::Type::Read, proc_id,
                              nullptr);
       req.size_bytes = tx_bytes;
+      req.ingress_id = tag;  // read by the PADC scheduler (ramulator2_padc.cc)
       /* Writes get no callback: Ramulator 2 would call it when the WR issues, or inside send when
          the write coalesces, and the glue acknowledges a write as soon as send accepts it. The
          callback carries the unfolded address, because two lines can fold to the same one. */
@@ -400,6 +403,15 @@ class Ramulator2Backend : public DramBackend {
       Ramulator::ConfigNode cmd_stats(Ramulator::ConfigNode::Map{});
       cmd_stats.set("impl", "ScarabCmdStats");
       plugins.push_back(cmd_stats);
+      /* PADC replaces the config's scheduler (ramulator2_padc.cc) */
+      if (padc_on) {
+        Ramulator::ConfigNode scheduler(Ramulator::ConfigNode::Map{});
+        scheduler.set("impl", "PADC");
+        controller.set("scheduler", scheduler);
+        Ramulator::ConfigNode padc_plugin(Ramulator::ConfigNode::Map{});
+        padc_plugin.set("impl", "ScarabPadc");
+        plugins.push_back(padc_plugin);
+      }
       controller.set("controller_plugins", plugins);
       sized.push_back(controller);
     }
@@ -592,6 +604,7 @@ class Ramulator2Backend : public DramBackend {
   uns parts = 1;     // transactions per Scarab line
   uns channel_shift = 0, channel_mask = 0;
   bool multi_channel = false;
+  bool padc_on = false;  // scheduling policy PADC or PADC_APS
   struct Line_Read {
     uns parts_left;
     int64_t arrive, depart;

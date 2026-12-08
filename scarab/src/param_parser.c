@@ -88,7 +88,7 @@ const char* sim_mode_names[] = {"uop", "full"
                                 "trace_bbv", "trace_bbv_distributed"
 #endif
 };
-const char* exit_cond_names[] = {"last_done", "first_done"};
+const char* exit_cond_names[] = {"last_done", "first_done", "slowest_done"};
 /* get_params() builds a heap-allocated merged argv (PARAMS.in + command line)
  * and returns a pointer into it. To avoid leaks, we track the base pointer
  * so main can free it via free_params_arg_list(). */

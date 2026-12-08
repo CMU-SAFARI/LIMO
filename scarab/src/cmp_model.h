@@ -82,6 +82,7 @@ extern Cmp_Model cmp_model;
 void cmp_init(uns mode);
 void cmp_reset(void);
 void cmp_cycle(void);
+void cmp_dump_core_state(uns proc_id);
 void cmp_debug(void);
 void cmp_per_core_done(uns8);
 void cmp_done(void);

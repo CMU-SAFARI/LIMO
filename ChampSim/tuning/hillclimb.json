@@ -1,0 +1,9 @@
+{
+  "algorithm": "hillclimb",
+  "epoch_cycles": 500000,
+  "hillclimb": { "step": 1, "accept_margin": 0 },
+  "params": [
+    { "module": "pythia", "name": "dyn_degree_grouped", "values": [-4, -3, -2, -1, 0, 1, 2, 3, 4] },
+    { "module": "mockingjay", "name": "flexmin_penalty", "values": [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4] }
+  ]
+}

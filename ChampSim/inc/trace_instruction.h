@@ -64,6 +64,19 @@ struct cloudsuite_instr {
 
   unsigned char asid[2];
 };
+// Version-2 (".champsim2") trace record, 512 bytes. Produced by
+// champsim_tracer_mt_roi_v2/v3 (champsim-infra pintool). Block 1 (first 64
+// bytes) is bit-identical to input_instr; the remaining 448 bytes carry
+// physical addresses (zero under PIN), per-operand access sizes, privilege,
+// instruction type, and load/store values -- none of which this simulator
+// consumes, so they are read and skipped as opaque payload.
+struct input_instr_v2 {
+  input_instr base;
+  unsigned char v2_payload[448];
+};
+
+static_assert(sizeof(input_instr) == 64, "v1 trace record must be 64 bytes");
+static_assert(sizeof(input_instr_v2) == 512, "v2 trace record must be 512 bytes");
 // NOLINTEND(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 
 #endif

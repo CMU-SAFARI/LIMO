@@ -19,10 +19,12 @@
 
 #include <bzlib.h>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <lzma.h>
 #include <memory>
 #include <zlib.h>
+#include <zstd.h>
 
 namespace champsim
 {
@@ -177,6 +179,88 @@ struct lzma_tag_t {
     *state = LZMA_STREAM_INIT;
     auto ret = ::lzma_stream_decoder(state.get(), std::numeric_limits<uint64_t>::max(), flags);
     assert(ret == LZMA_OK);
+    return state;
+  }
+};
+// zstd's streaming API does not expose a zlib-shaped state struct, so this
+// adapter carries the avail/next pointers inf_streambuf::underflow expects and
+// maps them onto ZSTD_inBuffer/ZSTD_outBuffer per call.
+struct zstd_state_adapter {
+  const unsigned char* next_in = nullptr;
+  unsigned avail_in = 0;
+  unsigned char* next_out = nullptr;
+  unsigned avail_out = 0;
+  unsigned long long total_out = 0;
+  ZSTD_DStream* dctx = nullptr;
+  ZSTD_CStream* cctx = nullptr;
+};
+
+inline int zstd_inflate_end(zstd_state_adapter* s)
+{
+  ::ZSTD_freeDStream(s->dctx);
+  return 0;
+}
+
+inline int zstd_deflate_end(zstd_state_adapter* s)
+{
+  ::ZSTD_freeCStream(s->cctx);
+  return 0;
+}
+
+struct zstd_tag_t {
+  using state_type = zstd_state_adapter;
+  using in_char_type = unsigned char;
+  using out_char_type = unsigned char;
+  using deflate_state_type = std::unique_ptr<state_type, detail::end_deleter<state_type, int, zstd_deflate_end>>;
+  using inflate_state_type = std::unique_ptr<state_type, detail::end_deleter<state_type, int, zstd_inflate_end>>;
+  using status_type = status_t;
+
+  static status_type deflate(deflate_state_type& x, bool flush)
+  {
+    ZSTD_inBuffer in{x->next_in, x->avail_in, 0};
+    ZSTD_outBuffer out{x->next_out, x->avail_out, 0};
+    auto ret = ::ZSTD_compressStream2(x->cctx, &out, &in, flush ? ZSTD_e_end : ZSTD_e_continue);
+    x->next_in += in.pos;
+    x->avail_in -= static_cast<unsigned>(in.pos);
+    x->next_out += out.pos;
+    x->avail_out -= static_cast<unsigned>(out.pos);
+    if (::ZSTD_isError(ret) != 0U) {
+      return status_type::ERROR;
+    }
+    return (flush && ret == 0) ? status_type::END : status_type::CAN_CONTINUE;
+  }
+
+  static status_type inflate(inflate_state_type& x)
+  {
+    ZSTD_inBuffer in{x->next_in, x->avail_in, 0};
+    ZSTD_outBuffer out{x->next_out, x->avail_out, 0};
+    auto ret = ::ZSTD_decompressStream(x->dctx, &out, &in);
+    x->next_in += in.pos;
+    x->avail_in -= static_cast<unsigned>(in.pos);
+    x->next_out += out.pos;
+    x->avail_out -= static_cast<unsigned>(out.pos);
+    x->total_out += out.pos;
+    if (::ZSTD_isError(ret) != 0U) {
+      return status_type::ERROR;
+    }
+    // ret == 0 means a frame boundary; the DStream accepts a following frame,
+    // so treat it as continuable (multi-frame .zst files decode seamlessly).
+    return status_type::CAN_CONTINUE;
+  }
+
+  static deflate_state_type new_deflate_state()
+  {
+    deflate_state_type state{new state_type};
+    state->cctx = ::ZSTD_createCStream();
+    ::ZSTD_initCStream(state->cctx, ZSTD_CLEVEL_DEFAULT);
+    return state;
+  }
+
+  static inflate_state_type new_inflate_state()
+  {
+    inflate_state_type state{new state_type};
+    state->dctx = ::ZSTD_createDStream();
+    ::ZSTD_initDStream(state->dctx);
     return state;
   }
 };

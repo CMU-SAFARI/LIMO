@@ -103,6 +103,8 @@ public:
     };
     champsim::waitable<returned_value> data_promise{};
     uint32_t cpu;
+    // From the response: the core whose prefetch DRAM served (PADC accounting).
+    uint32_t dram_pf_cpu = std::numeric_limits<uint32_t>::max();
 
     access_type type;
     bool prefetch_from_this;
@@ -120,6 +122,10 @@ public:
   };
 
 private:
+  // Demands whose prefetch the PADC memory controller dropped after they had
+  // joined it; re-requested from the lower level as soon as it accepts them.
+  std::deque<request_type> pending_reissue{};
+
   bool try_hit(const tag_lookup_type& handle_pkt);
   bool handle_fill(const mshr_type& fill_mshr);
   bool handle_miss(const tag_lookup_type& handle_pkt);

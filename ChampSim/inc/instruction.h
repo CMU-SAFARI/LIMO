@@ -194,6 +194,8 @@ private:
 public:
   ooo_model_instr(uint8_t cpu, input_instr instr) : ooo_model_instr(instr, {cpu, cpu}) {}
   ooo_model_instr(uint8_t /*cpu*/, cloudsuite_instr instr) : ooo_model_instr(instr, {instr.asid[0], instr.asid[1]}) {}
+  // v2 record: block 1 is a verbatim input_instr; the payload is not consumed.
+  ooo_model_instr(uint8_t cpu, const input_instr_v2& instr) : ooo_model_instr(instr.base, {cpu, cpu}) {}
 
   [[nodiscard]] std::size_t num_mem_ops() const { return std::size(destination_memory) + std::size(source_memory); }
 };

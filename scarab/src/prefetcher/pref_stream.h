@@ -92,6 +92,11 @@ typedef struct {
 
 void pref_stream_init(HWP* hwp);
 
+/* Online tuner: core proc_id's stream aggressiveness (prefetches sent per trigger, and
+   distance in lines). get returns FALSE if no stream prefetcher instance exists. */
+Flag pref_stream_get_aggr(uns proc_id, uns* num_tosend, uns* distance);
+void pref_stream_set_aggr(uns proc_id, uns num_tosend, uns distance);
+
 void pref_stream_per_core_done(uns proc_id);
 /*************************************************************/
 /* HWP Interface */

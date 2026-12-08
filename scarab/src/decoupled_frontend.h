@@ -377,6 +377,9 @@ struct Decoupled_FE {
   int conf_off_path;
   int sched_off_path;
   bool stalled;
+  /* per-core fetch watchdog: cycles since this DFE last built a fetch target
+     (a single shared counter would let one core's progress mask another's) */
+  int fwd_progress = 0;
   bool exit_on_off_path;
   uint64_t op_num;
   uint64_t current_off_path_op_num;

@@ -65,3 +65,4 @@ test_string_pinball/
 .vscode/*
 *.code-workspace
 .env
+build4*/

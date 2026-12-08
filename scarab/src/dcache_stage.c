@@ -53,6 +53,7 @@
 #include "cmp_model.h"
 #include "map.h"
 #include "model.h"
+#include "ramulator.h"
 #include "statistics.h"
 #include "thread.h"
 
@@ -600,6 +601,11 @@ static inline Flag dcache_miss_new_mem_req(Op* op, Addr line_addr, Mem_Req_Type 
 }
 
 static inline void dcache_cacheline_hit(Op* op, Addr line_addr, Dcache_Data* line) {
+  if (line->padc_pf) {  // PADC: the first demand use of a DRAM-served prefetch
+    line->padc_pf = FALSE;
+    ramulator_padc_line_used(dc->proc_id);
+  }
+
   /* prefetching handle */
   if (PREF_FRAMEWORK_ON && (PREF_UPDATE_ON_WRONGPATH || !op->off_path)) {
     // if framework is on use new prefetcher. otherwise old one
@@ -855,20 +861,24 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
 
   data = (Dcache_Data*)cache_insert(&dc->dcache, dc->proc_id, req->addr, &line_addr, &repl_line_addr);
   ASSERT(dc->proc_id, req->emitted_cycle);
-  ASSERT(dc->proc_id, cycle_count >= req->emitted_cycle);
+  /* emitted_cycle may come from a different frequency domain than this
+     core's clock (e.g. a prefetch emitted at the uncore clock while per-core
+     DVFS runs this core slower), so the latency delta can be negative;
+     clamp it — these are diagnostic latency stats only. */
+  Counter fill_delta = cycle_count >= req->emitted_cycle ? cycle_count - req->emitted_cycle : 0;
   ASSERT(dc->proc_id, ((int)req->mlc_hit + (int)req->l1_hit) < 2);
 
   STAT_EVENT(dc->proc_id, DCACHE_FILL);
-  INC_STAT_EVENT(dc->proc_id, DATA_LD_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);
+  INC_STAT_EVENT(dc->proc_id, DATA_LD_CYCLES_ONPATH + req->off_path, fill_delta);
   if (req->mlc_hit) {
     STAT_EVENT(dc->proc_id, DATA_LD_MLC_ACCESSES_ONPATH + req->off_path);
-    INC_STAT_EVENT(dc->proc_id, DATA_LD_MLC_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);
+    INC_STAT_EVENT(dc->proc_id, DATA_LD_MLC_CYCLES_ONPATH + req->off_path, fill_delta);
   } else if (req->l1_hit) {
     STAT_EVENT(dc->proc_id, DATA_LD_L1_ACCESSES_ONPATH + req->off_path);
-    INC_STAT_EVENT(dc->proc_id, DATA_LD_L1_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);
+    INC_STAT_EVENT(dc->proc_id, DATA_LD_L1_CYCLES_ONPATH + req->off_path, fill_delta);
   } else {
     STAT_EVENT(dc->proc_id, DATA_LD_MEM_ACCESSES_ONPATH + req->off_path);
-    INC_STAT_EVENT(dc->proc_id, DATA_LD_MEM_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);
+    INC_STAT_EVENT(dc->proc_id, DATA_LD_MEM_CYCLES_ONPATH + req->off_path, fill_delta);
   }
 
   return data;
@@ -900,6 +910,7 @@ static inline void dcache_fill_process_cacheline(Mem_Req* req, Dcache_Data* data
     data->HW_prefetched = FALSE;
   }
   data->prefetcher_id = data->HW_prefetch ? req->prefetcher_id : 0;
+  data->padc_pf = mem_padc_tags_line(req, DEST_DCACHE);
   data->pref_loadPC = req->pref_loadPC;
   data->global_hist = req->global_hist;
 

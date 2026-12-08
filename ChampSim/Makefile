@@ -18,7 +18,9 @@ override REPLACEMENT_ROOT += $(addsuffix /replacement,$(MODULE_ROOT))
 TRIPLET_DIR = $(patsubst %/,%,$(firstword $(filter-out $(ROOT_DIR)/vcpkg_installed/vcpkg/, $(wildcard $(ROOT_DIR)/vcpkg_installed/*/))))
 override CPPFLAGS += -I$(OBJ_ROOT)
 override LDFLAGS  += -L$(TRIPLET_DIR)/lib -L$(TRIPLET_DIR)/lib/manual-link
-override LDLIBS   += -lCLI11 -llzma -lz -lbz2 -lfmt
+# zstd is linked statically from the system package (no vcpkg port installed);
+# static keeps compute nodes free of a libzstd.so version requirement.
+override LDLIBS   += -lCLI11 -llzma -lz -lbz2 -lfmt -l:libzstd.a
 
 .PHONY: all clean compile_commands compile_commands_clean configclean test pytest maketest
 

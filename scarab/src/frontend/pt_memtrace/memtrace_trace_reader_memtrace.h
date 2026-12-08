@@ -65,6 +65,20 @@ class TraceReaderMemtrace : public TraceReader {
   unsigned int knob_verbose_ = 0;
   bool trace_has_encodings_ = false;
 
+  /* DR decode mode this reader's trace needs (DR_ISA_REGDEPS for
+     ARCH_REGDEPS traces, DR's native mode otherwise). dcontext_ is the
+     process-global standalone context, so the ISA mode it carries is global
+     state shared by every reader; getNextInstruction__ re-applies this before
+     decoding so a mixed-flavor multi-core run decodes each core correctly. */
+  dr_isa_mode_t isa_mode_ = DR_ISA_AMD64;
+
+  /* Decoded static info per PC, the DR-ISA sibling of TraceReader::xed_map_
+     (same tuple layout, same MAP_* indices). Per reader, i.e. per core: a PC
+     is only unique within one trace's address space, so one shared cache
+     would hand a core another core's decoded instruction whenever two traces
+     share a PC -- which is the common case across distinct binaries. */
+  std::unordered_map<uint64_t, std::tuple<int, bool, bool, bool, ctype_pin_inst>> ctype_inst_map_ = {};
+
   enum class MTState {
     INST,
     MEM1,
@@ -76,6 +90,7 @@ class TraceReaderMemtrace : public TraceReader {
   bool reader_at_eof_ = false;
   bool reader_first_read_ = true;
   uint64_t roi_end_ = 0;
+  uint64_t replays_ = 0;  // times the trace was started over (--memtrace_replay)
 
   bool advanceReader();
 

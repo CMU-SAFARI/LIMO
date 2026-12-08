@@ -8,6 +8,7 @@
 #ifndef __PYTHIA_H__
 #define __PYTHIA_H__
 
+#include <array>
 #include <deque>
 
 #include "champsim.h"
@@ -28,8 +29,16 @@ private:
   /* for managing stats */
   PythiaStats stats;
 
+  /* Knobs an online tuner (tuning.h) may change while the simulation runs.
+   * rewards[type][high_bw] starts at the PYTHIA::reward_* values; degree_offset
+   * is added to every dynamic prefetch degree, which is then clamped to
+   * [0, max_degree] (degree 0 issues no prefetch). */
+  std::array<std::array<int32_t, 2>, RewardType::num_rewards> rewards{};
+  int32_t degree_offset = 0;
+
   // local functions
   void init_knobs();
+  void register_tuner_knobs();
   void update_global_state(uint64_t pc, uint64_t page, uint32_t offset, uint64_t address);
   Scooby_STEntry* update_local_state(uint64_t pc, uint64_t page, uint32_t offset, uint64_t address);
   uint32_t predict(uint64_t address, uint64_t page, uint32_t offset, State* state, std::vector<uint64_t>& pref_addr);

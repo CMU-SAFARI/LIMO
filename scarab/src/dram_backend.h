@@ -44,8 +44,8 @@ class DramBackend {
 
   /* Offers one line-sized request. Returns false if the controller's queue is full, in which
      case nothing was enqueued. A write is never called back: the glue acknowledges it once
-     send returns true. */
-  virtual bool send(long addr, bool is_write, int proc_id) = 0;
+     send returns true. tag is the read's PADC slot (padc.h), or -1. */
+  virtual bool send(long addr, bool is_write, int proc_id, int tag) = 0;
   /* Advances DRAM by one memory-clock cycle. */
   virtual void tick() = 0;
   /* Ends the simulation and writes the backend's own stats file. */

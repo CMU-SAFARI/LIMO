@@ -34,6 +34,7 @@
 #include "dram_stats.h"
 #include "extent_set.h"
 #include "operable.h"
+#include "padc.h"
 
 struct DRAM_ADDRESS_MAPPING {
   constexpr static std::size_t SLICER_OFFSET_IDX = 0;
@@ -112,6 +113,12 @@ struct DRAM_CHANNEL final : public champsim::operable {
     std::vector<uint64_t> instr_depend_on_me{};
     std::vector<std::deque<response_type>*> to_return{};
 
+    // Read by the PADC scheduler only. ready_time cannot age requests for
+    // dropping: swap_write_mode() resets it when it unschedules one.
+    bool is_prefetch = false;
+    uint32_t cpu = champsim::padc::no_core;
+    champsim::chrono::clock::time_point arrival_time{};
+
     explicit request_type(const typename champsim::channel::request_type& req);
   };
   using value_type = request_type;
@@ -157,6 +164,9 @@ struct DRAM_CHANNEL final : public champsim::operable {
   using stats_type = dram_stats;
   stats_type roi_stats, sim_stats;
 
+  // Owned by MEMORY_CONTROLLER; null under the baseline scheduler.
+  champsim::padc::controller_state* padc = nullptr;
+
   // Latencies
   const champsim::chrono::clock::duration tRP, tRCD, tCAS, tRAS, tREF, tRFC, DRAM_DBUS_TURN_AROUND_TIME, DRAM_DBUS_RETURN_TIME, DRAM_DBUS_BANKGROUP_STALL;
 
@@ -176,6 +186,19 @@ struct DRAM_CHANNEL final : public champsim::operable {
   long populate_dbus();
   DRAM_CHANNEL::queue_type::iterator schedule_packet();
   long service_packet(DRAM_CHANNEL::queue_type::iterator pkt);
+
+  // frfcfs/PADC read scheduling: the best unscheduled read request, by
+  // schedule_rank() and then age.
+  DRAM_CHANNEL::queue_type::iterator schedule_ranked_read();
+  // Lexicographic priority, larger first: {bank ready, critical, row hit, urgent}.
+  [[nodiscard]] std::array<bool, 4> schedule_rank(const request_type& req) const;
+  // APD: drop unscheduled prefetches that waited past their core's threshold.
+  long drop_stale_prefetches();
+  // The response for a read, tagged for PADC accuracy accounting when the
+  // request was served as a prefetch.
+  [[nodiscard]] response_type make_response(const request_type& req, champsim::address data) const;
+  // `absorber` takes over `absorbed`, a duplicate read of the same block.
+  void merge_padc_state(request_type& absorber, const request_type& absorbed);
 
   void initialize() final;
   long operate() final;
@@ -252,8 +275,18 @@ class MEMORY_CONTROLLER : public champsim::operable
   BwBucketWinMulti bw_sys{};
   uint8_t bw_bucket16_sys{0};
 
+  champsim::padc::controller_state padc_state{};
+
 public:
   std::vector<DRAM_CHANNEL> channels;
+
+  // Set by main.cc from the command line before initialize().
+  static champsim::padc::settings padc_settings;
+
+  // Called through the champsim::padc hooks while a PADC scheduler runs.
+  void padc_demand_merged(champsim::address addr);
+  void padc_prefetch_used(uint32_t cpu);
+  void print_padc_stats(std::ostream& os) const;
 
   MEMORY_CONTROLLER(champsim::chrono::picoseconds dbus_period, champsim::chrono::picoseconds mc_period, std::size_t t_rp, std::size_t t_rcd, std::size_t t_cas,
                     std::size_t t_ras, champsim::chrono::microseconds refresh_period, std::vector<channel_type*>&& ul, std::size_t rq_size, std::size_t wq_size,

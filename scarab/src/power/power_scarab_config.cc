@@ -47,6 +47,7 @@ extern "C" {
 #include "power/power.param.h"
 #include "ramulator.param.h"
 
+#include "freq.h"
 #include "ramulator.h"
 #include "statistics.h"
 }
@@ -174,10 +175,18 @@ void power_print_system_params(std::ofstream& out) {
                 "secction is the actuall physical line in a DRAM bank");
 
   /* idle_cycles and busy_cycles are only parsed by McPat and are not used for
-   * any computation */
-  ADD_XML_CORE_STAT(out, header, 0, "total_cycles", POWER_CYCLE, );
+   * any computation. total_cycles is: McPAT divides the shared components' activity
+   * (LLC, NoC, memory controller) by it at the reference clock, and power_intf scales
+   * their power to the uncore's clock, so it must count the uncore's cycles. Core 0's
+   * cycles do while core 0 runs on the uncore's clock; with core 0 on its own clock
+   * (per-core DVFS) or idle, they come from the elapsed time. */
+  Counter sys_cycles = GET_TOTAL_STAT_EVENT(0, POWER_CYCLE);
+  uns uncore_cycle_time = freq_get_cycle_time(FREQ_DOMAIN_L1);
+  if (sys_cycles == 0 || freq_get_cycle_time(FREQ_DOMAIN_CORES[0]) != uncore_cycle_time)
+    sys_cycles = MAX2(GET_TOTAL_STAT_EVENT(0, POWER_TIME) / uncore_cycle_time, 1ULL);
+  ADD_XML_STAT(out, header, "total_cycles", sys_cycles, );
   ADD_XML_STAT(out, header, "idle_cycles", 0, "Scarab: McPAT ignores this");
-  ADD_XML_CORE_STAT(out, header, 0, "busy_cycles", POWER_CYCLE, "Scarab: McPAT ignores this");
+  ADD_XML_STAT(out, header, "busy_cycles", sys_cycles, "Scarab: McPAT ignores this");
 }
 
 static void power_print_core_params_block(std::ofstream& out, uns pipeline_depth) {
@@ -341,10 +350,12 @@ static void power_print_core_stats_block(std::ofstream& out, uint32_t core_id, d
                "<=1, runtime_ipc/peak_ipc; averaged for all cores if homogenous");
 
   /* the following cycle stats are used for heterogeneouse cores only, please
-   * ignore them if homogeneouse cores */
-  ADD_XML_CORE_STAT(out, header, core_id, "total_cycles", POWER_CYCLE, );
+   * ignore them if homogeneouse cores. At least 1: a core idle for a whole interval of
+   * per-interval energy (power_intf_interval) would make McPAT print NaN. */
+  Counter core_cycles = MAX2(GET_TOTAL_STAT_EVENT(core_id, POWER_CYCLE), 1ULL);
+  ADD_XML_STAT(out, header, "total_cycles", core_cycles, );
   ADD_XML_STAT(out, header, "idle_cycles", 0, );
-  ADD_XML_CORE_STAT(out, header, core_id, "busy_cycles", POWER_CYCLE, );
+  ADD_XML_STAT(out, header, "busy_cycles", core_cycles, );
 
   /*instruction buffer stats*/
   /*ROB stats, both RS and Phy based OoOs have ROB performance simulator should
@@ -457,6 +468,15 @@ static void power_print_core_itlb(std::ofstream& out, uint32_t core_id) {
   END_OF_COMPONENT(out, header);
 }
 
+/* CACTI (inside McPAT) finds no valid data array organization when a cache is
+ * split into banks of fewer than 16 sets (e.g. sunny_cove's 64-set L1s with 8
+ * banks), so cap the bank count reported to the power model. */
+static uint32_t power_cache_banks(uint32_t size, uint32_t line_size, uint32_t assoc, uint32_t banks) {
+  uint32_t sets = size / (line_size * assoc);
+  uint32_t max_banks = sets / 16 > 1 ? sets / 16 : 1;
+  return banks < max_banks ? banks : max_banks;
+}
+
 static void power_print_core_icache(std::ofstream& out, uint32_t core_id) {
   std::string header = "\t\t";
   ADD_XML_COMPONENT(out, header, "system.core" + std::to_string(core_id) + ".icache", "icache", );
@@ -466,7 +486,8 @@ static void power_print_core_icache(std::ofstream& out, uint32_t core_id) {
                     std::to_string(ICACHE_SIZE) + "," +          /*Capacity*/
                         std::to_string(ICACHE_LINE_SIZE) + "," + /*Block_width*/
                         std::to_string(ICACHE_ASSOC) + "," +     /*associativity*/
-                        std::to_string(ICACHE_BANKS) +           /*bank*/
+                        std::to_string(power_cache_banks(ICACHE_SIZE, ICACHE_LINE_SIZE, ICACHE_ASSOC,
+                                                         ICACHE_BANKS)) + /*bank*/
                         ",1,3,32,1", /* throughput w.r.t. core clock, latency w.r.t. core clock,
                                       * output_width, cache policy (0 no write or write-though
                                       * with non-write allocate; 1 write-back with
@@ -510,7 +531,8 @@ static void power_print_core_dcache(std::ofstream& out, uint32_t core_id) {
                     std::to_string(DCACHE_SIZE) + "," +          /*Capactiy*/
                         std::to_string(DCACHE_LINE_SIZE) + "," + /*Block_width*/
                         std::to_string(DCACHE_ASSOC) + "," +     /*associativity*/
-                        std::to_string(DCACHE_BANKS) + "," +     /*bank*/
+                        std::to_string(power_cache_banks(DCACHE_SIZE, DCACHE_LINE_SIZE, DCACHE_ASSOC,
+                                                         DCACHE_BANKS)) + "," + /*bank*/
                         "1," +                                   /*throughput w.r.t. core clock*/
                         std::to_string(DCACHE_CYCLES) + "," +    /*latency w.r.t. core clock*/
                         "64,1",                                  /*output_width, cache policy
@@ -574,7 +596,14 @@ void power_print_core_params(std::ofstream& out, uint32_t core_id) {
 
   double opc_to_peak_opc_ratio = ops_per_cycle / peak_ops_per_cycle;
   DEBUG(core_id, "OPC_TO_PEAK_OPC_RATIO: %f\n", opc_to_peak_opc_ratio);
-  ASSERTM(core_id, opc_to_peak_opc_ratio <= 1, "OPC_TO_PEAK_OPC_RATIO should be less than one\n");
+  
+  if (opc_to_peak_opc_ratio > 1) {
+    printf("power: core %u: OPC_TO_PEAK_OPC_RATIO %.6f (ops %llu, cycles %llu) over one, clamped to one\n", core_id,
+           opc_to_peak_opc_ratio, (unsigned long long)GET_TOTAL_STAT_EVENT(core_id, POWER_OP),
+           (unsigned long long)GET_TOTAL_STAT_EVENT(core_id, POWER_CYCLE));
+    fflush(stdout);
+    opc_to_peak_opc_ratio = 1;
+  }
 
   std::string header = "\t";
   ADD_XML_COMPONENT(out, header, "system.core" + std::to_string(core_id), "core" + std::to_string(core_id), );

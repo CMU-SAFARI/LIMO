@@ -72,7 +72,7 @@ add_compile_options(
 add_subdirectory(pin/pin_lib)
 add_subdirectory(pin/pin_exec/testing)
 
-set(scarab_dirs bp debug bp/template_lib dvfs frontend globals isa libs memory power prefetcher confidence .)
+set(scarab_dirs bp debug bp/template_lib dvfs frontend globals isa libs memory power prefetcher confidence tuning .)
 if(DEFINED ENV{SCARAB_ENABLE_PT_MEMTRACE})
   set(scarab_dirs ${scarab_dirs} frontend/pt_memtrace)
 endif()
@@ -113,6 +113,7 @@ target_link_libraries(scarab
     PRIVATE
         ramulator2
         pin_lib_for_scarab
+        yaml-cpp::yaml-cpp  # the online tuner's JSON config (tuning/tuning.cc)
 )
 if(DEFINED ENV{SCARAB_ENABLE_PT_MEMTRACE})
   target_link_libraries(scarab PRIVATE dynamorio pt_memtrace)

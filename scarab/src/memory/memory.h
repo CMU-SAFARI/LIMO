@@ -74,6 +74,7 @@ typedef struct L1_Data_struct {
                                experienced */
   Counter fetch_cycle;
   Counter onpath_use_cycle;
+  Flag padc_pf; /* PADC: filled by a DRAM-served prefetch no demand has used yet */
 } L1_Data;
 
 typedef L1_Data MLC_Data; /* Use the same data structure for simplicity */
@@ -208,6 +209,7 @@ void reset_memory(void);
 void recover_memory(void);
 void debug_memory(void);
 void update_memory(void);
+void mem_dump_state(uns proc_id);
 
 Flag scan_stores(Addr, uns);
 void op_nuke_mem_req(Op*);
@@ -219,6 +221,11 @@ L1_Data* do_mlc_access_addr(Addr);
 Flag new_mem_req(Mem_Req_Type type, uns8 proc_id, Addr addr, uns size, uns delay, Op* op, Flag done_func(Mem_Req*),
                  Counter unique_num, Pref_Req_Info*);
 void mem_free_req(Mem_Req* req);
+/* PADC (padc.h): whether the line req fills at level carries the prefetch's P bit; whether
+   a prefetch in DRAM can be taken back; and taking it back. */
+Flag mem_padc_tags_line(Mem_Req* req, Destination level);
+Flag mem_padc_can_drop(Mem_Req* req);
+void mem_padc_drop_req(Mem_Req* req);
 void mem_complete_bus_in_access(Mem_Req* req, Counter priority);
 void mem_destroy_req_pool(void);
 void mem_clear_crit_path(void);

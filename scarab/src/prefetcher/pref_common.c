@@ -747,8 +747,11 @@ static void pref_drain_queue(uns proc_id, List* q, Destination dest) {
   for (List_Entry *e = q->head, *next; e; e = next) {
     next = e->next;
     Pref_Mem_Req* pf = (Pref_Mem_Req*)&e->data;
-    ASSERT(proc_id, proc_id == pf->proc_id);
-    ASSERT(proc_id, proc_id == pf->line_addr >> 58);
+    /* Shared queues (PREF_SHARED_QUEUES) hold every core's requests and are drained as
+       core 0's: each request is issued for, and counted to, its own core. */
+    uns8 req_proc = pf->proc_id;
+    ASSERT(proc_id, PREF_SHARED_QUEUES || req_proc == proc_id);
+    ASSERT(req_proc, req_proc == pf->line_addr >> 58);
     if (cycle_count < pf->rdy_cycle)
       break;
 
@@ -761,13 +764,13 @@ static void pref_drain_queue(uns proc_id, List* q, Destination dest) {
     info.dest = dest;
     info.probed = TRUE;
     Flag blocked = FALSE; /* no bank port or MSHR this cycle */
-    switch (pref_issue(proc_id, dest, pf->line_addr, MRT_DPRF, line_size, delay, fill, &info)) {
+    switch (pref_issue(req_proc, dest, pf->line_addr, MRT_DPRF, line_size, delay, fill, &info)) {
       case PREF_ISSUE_BANK_BUSY:
-        STAT_EVENT(proc_id, bank_stat);
+        STAT_EVENT(req_proc, bank_stat);
         blocked = TRUE;
         break;
       case PREF_ISSUE_HIT:
-        STAT_EVENT(proc_id, drop_stat);
+        STAT_EVENT(req_proc, drop_stat);
         break;
       case PREF_ISSUE_NO_MSHR:
         STAT_EVENT(0, stall_stat);

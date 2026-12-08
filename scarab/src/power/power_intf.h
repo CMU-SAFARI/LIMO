@@ -63,4 +63,12 @@ double power_intf_result(Power_Domain domain, Power_Result result);
 /* Clean up */
 void power_intf_done(void);
 
+/* Per-interval energy (the online tuner, tuning/tuning.cc): from this call on,
+   power_intf_interval() runs the power model on the activity since the previous call
+   and adds that interval's energy to the ENERGY stats, and power_intf_done() covers only
+   the tail. The POWER_* stats themselves stay cumulative. */
+void power_intf_interval_begin(void);
+/* Energy (J) of the interval that just ended */
+double power_intf_interval(void);
+
 #endif  // __POWER_INTF_H__

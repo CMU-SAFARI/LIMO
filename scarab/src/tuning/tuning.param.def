@@ -1,0 +1,8 @@
+/* -*- Mode: c -*- */
+
+/* Online tuner (tuning/tuning.cc). tuner_config is a JSON file in the format of
+   ChampSim's --tuner-config (scarab/tuning/ has examples); without it nothing changes.
+   tuner_log writes one CSV row per tuner iteration to <file_tag>tuner.csv. */
+
+DEF_PARAM(  tuner_config        , TUNER_CONFIG         , char * , string , NULL  ,       )
+DEF_PARAM(  tuner_log           , TUNER_LOG            , Flag   , Flag   , TRUE  ,       )

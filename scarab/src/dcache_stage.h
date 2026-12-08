@@ -78,6 +78,7 @@ typedef struct Dcache_Data_struct {
 
   Counter fetch_cycle;      /* when was this data fetched into the cache? */
   Counter onpath_use_cycle; /* when was this data last used by correct path? */
+  Flag padc_pf;             /* PADC: filled by a DRAM-served prefetch no demand has used yet */
 } Dcache_Data;
 
 /**************************************************************************************/

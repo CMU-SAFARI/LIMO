@@ -52,6 +52,7 @@ enum operating_mode_enum {
 enum exit_cond_enum {
   LAST_DONE,
   FIRST_DONE,
+  SLOWEST_DONE, /* cores keep running past inst_limit; the run ends once every core has reached it */
   NUM_EXIT_CONDS
 };
 

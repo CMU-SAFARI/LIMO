@@ -109,7 +109,13 @@ uns op_sources_add(Op* op, Dep_Type type, Op* src_op, Counter src_op_num, Counte
   Src_Info* info;
 
   ASSERT(op->proc_id, op && src_op);
-  ASSERT(op->proc_id, op->proc_id == src_op->proc_id);
+  /* A map entry may hold a pointer to an op since freed and recycled to
+     another core (or the shared invalid_op sentinel). Such stale deps are
+     filtered by the unique_num/op_pool_valid check before any use (see
+     add_to_wake_up_lists / wake_up_ops); only a LIVE matching source must
+     be same-core. */
+  ASSERT(op->proc_id,
+         op->proc_id == src_op->proc_id || src_op->unique_num != src_unique_num || !src_op->op_pool_valid);
   ASSERT(op->proc_id, type < NUM_DEP_TYPES);
   ASSERTM(op->proc_id, src_op_num < op->op_num, "op:%s  src_op:%s\n", unsstr64(op->op_num), unsstr64(src_op_num));
 

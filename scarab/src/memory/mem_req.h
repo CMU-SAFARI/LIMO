@@ -198,6 +198,9 @@ struct Mem_Req_struct {
   Counter dram_core_service_cycles_at_start; /* "Virtual clock" timestamp */
   uns fdip_pref_off_path;         /*set if the mem_req is requested by FDIP on the actual wrong path prediction*/
   Counter cyc_hit_by_demand_load; /*set if the mem_req (requested by FDIP) is hit by a demand load*/
+  Flag padc_pf;                   /* PADC: entered DRAM as a prefetch (counted in PSC) */
+  Flag padc_used;                 /* PADC: a demand joined it after that (counted in PUC) */
+  int padc_slot;                  /* PADC: its slot (padc.h) while in DRAM, else -1 */
 };
 
 /**************************************************************************************/

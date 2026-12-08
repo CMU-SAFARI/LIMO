@@ -7,13 +7,21 @@
 
 #include "pythia.h"
 
+#include <cmath>
+#include <string>
+#include <utility>
+
 #include "cache.h"
 #include "dpc_api.h"
 #include "pythia_params.h"
+#include "tuning.h"
 
 void pythia::prefetcher_initialize()
 {
   init_knobs();
+  if (champsim::tuning::enabled()) {
+    register_tuner_knobs();
+  }
 
   last_evicted_tracker = NULL;
   brain_featurewise = new LearningEngineFeaturewise(PYTHIA::alpha, PYTHIA::gamma, PYTHIA::epsilon, (uint32_t)Actions.size(), PYTHIA::seed, PYTHIA::policy,
@@ -70,6 +78,28 @@ uint32_t pythia::prefetcher_cache_fill(champsim::address addr, long set, long wa
 {
   register_fill(addr.to<uint64_t>());
   return 0;
+}
+
+void pythia::register_tuner_knobs()
+{
+  champsim::tuning::register_knob(
+      "pythia", intern_->NAME, "dyn_degree_grouped", [this] { return static_cast<double>(degree_offset); },
+      [this](double v) { degree_offset = static_cast<int32_t>(std::lround(v)); });
+
+  // reward_<type> and reward_hbw_<type>
+  const std::pair<const char*, RewardType> types[] = {{"correct_timely", RewardType::correct_timely},
+                                                      {"correct_untimely", RewardType::correct_untimely},
+                                                      {"incorrect", RewardType::incorrect},
+                                                      {"none", RewardType::none},
+                                                      {"out_of_bounds", RewardType::out_of_bounds}};
+  for (auto [type_name, type] : types) {
+    for (std::size_t hbw : {0, 1}) {
+      champsim::tuning::register_knob(
+          "pythia", intern_->NAME, std::string{"reward_"} + (hbw == 1 ? "hbw_" : "") + type_name,
+          [this, type = type, hbw] { return static_cast<double>(rewards[type][hbw]); },
+          [this, type = type, hbw](double v) { rewards[type][hbw] = static_cast<int32_t>(std::lround(v)); });
+    }
+  }
 }
 
 void pythia::prefetcher_cycle_operate() {}

@@ -428,6 +428,40 @@ void uop_cache_insert_FT(const std::vector<Uop_Cache_Data> inserting_FT, FT_Info
     lines_exist = first_lookup != nullptr;
   }
 
+  /*
+   * The FT's first line is cached, but a later line is missing or differs: the cached FT is incomplete, and
+   * the loop below would assert. The incomplete FT is dropped and the FT inserted as new. This checks each line
+   * the way the loop below does, so an FT the loop accepts is left exactly as before.
+   */
+  if (lines_exist) {
+    bool complete = true;
+    for (const auto& it : inserting_FT) {
+      Uop_Cache_Data* line = (it == *first_line)
+                                 ? first_lookup
+                                 : uc_cpp->uop_cache->access({it.line_start, inserting_FT_info.static_info}, false);
+      if (!line || !(*line == it)) {
+        complete = false;
+        break;
+      }
+    }
+    if (!complete) {
+      STAT_EVENT(uc->proc_id, UOP_CACHE_FT_PARTIAL_DROPPED);
+      // the cached lines, following their offsets from the first, then the lines being inserted
+      Addr addr = first_line->line_start;
+      for (uns n = 0; n <= UOP_CACHE_ASSOC; n++) {
+        Entry<Uop_Cache_Key, Uop_Cache_Data> dropped = uc_cpp->uop_cache->invalidate({addr, inserting_FT_info.static_info});
+        if (!dropped.valid || dropped.data.end_of_ft || dropped.data.offset == 0)
+          break;
+        addr += dropped.data.offset;
+      }
+      for (const auto& it : inserting_FT) {
+        uc_cpp->uop_cache->invalidate({it.line_start, inserting_FT_info.static_info});
+      }
+      first_lookup = nullptr;
+      lines_exist = false;
+    }
+  }
+
   // Pre-allocate space for the entire FT before insertion
   if (!lines_exist) {
     uop_cache_preallocate_space(inserting_FT, inserting_FT_info);

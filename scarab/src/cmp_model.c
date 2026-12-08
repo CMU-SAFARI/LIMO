@@ -40,6 +40,7 @@
 #include "bp/bp.param.h"
 #include "core.param.h"
 #include "dvfs/dvfs.param.h"
+#include "tuning/tuning.param.h"
 #include "general.param.h"
 #include "memory/memory.param.h"
 #include "prefetcher/pref.param.h"
@@ -47,6 +48,7 @@
 #include "bp/bp_targ_mech.h"
 #include "dvfs/dvfs.h"
 #include "dvfs/perf_pred.h"
+#include "tuning/tuning.h"
 #include "memory/cache_part.h"
 #include "prefetcher/D_JOLT.h"
 #include "prefetcher/FNL+MMA.h"
@@ -158,6 +160,9 @@ void cmp_init(uns mode) {
   if (DVFS_ON)
     dvfs_init();
 
+  if (TUNER_CONFIG)
+    tuning_init();
+
   cache_part_init();
 }
 
@@ -201,7 +206,26 @@ void cmp_cycle() {
 
   if (DVFS_ON)
     dvfs_cycle();
+  if (TUNER_CONFIG)
+    tuning_cycle();
   cache_part_update();
+}
+
+/* cmp_dump_core_state: a wedged core's oldest ops, icache state and memory */
+void cmp_dump_core_state(uns proc_id) {
+  Node_Stage* n = &cmp_model.node_stage[proc_id];
+  Icache_Stage* i = &cmp_model.icache_stage[proc_id];
+  fprintf(stderr, "cmp_dump_core_state: core %u: %d ops in the node table, next to retire op %llu; icache state %d next %d\n",
+          proc_id, n->node_count, (unsigned long long)n->ret_op, (int)i->state, (int)i->next_state);
+  uns k = 0;
+  for (Op* op = n->node_head; op && k < 6; op = op->next_node, k++) {
+    fprintf(stderr, "  op %llu addr 0x%llx mem_type %d state %d off_path %d rdy %llu sched %llu exec %llu dcache %llu done %llu\n",
+            (unsigned long long)op->op_num, (unsigned long long)op->inst->addr, (int)op->uop->mem_type,
+            (int)op->state, op->off_path, (unsigned long long)op->cycles.rdy_cycle, (unsigned long long)op->cycles.sched_cycle,
+            (unsigned long long)op->cycles.exec_cycle, (unsigned long long)op->cycles.dcache_cycle,
+            (unsigned long long)op->cycles.done_cycle);
+  }
+  mem_dump_state(proc_id);
 }
 
 void cmp_istreams(void) {
@@ -313,6 +337,8 @@ void cmp_done() {
     pref_done();
   if (DVFS_ON)
     dvfs_done();
+  if (TUNER_CONFIG)
+    tuning_done();
 
   finalize_memory();
   for (uns proc_id = 0; proc_id < NUM_CORES; proc_id++) {
@@ -341,8 +367,11 @@ void cmp_per_core_done(uns8 proc_id) {
 void cmp_wake(Op* src_op, Op* dep_op, uns rdy_bit) {
   /* Make the op independent, if it is dependent on a BOGUS op */
 
-  // cmp: since this function use node, we need to set node properly
+  // cmp: since this function use node, we need to set node properly.
+  // Memory-side wakeups arrive outside the per-core stage swap, so the
+  // issue-queue current pointer must be re-aimed at the op's core too.
   set_node_stage(&cmp_model.node_stage[src_op->proc_id]);
+  set_issue_queue(src_op->proc_id);
 
   ASSERTM(src_op->proc_id, src_op->proc_id == dep_op->proc_id, "src id: %i, dep id: %i\n", src_op->proc_id,
           dep_op->proc_id);
@@ -449,6 +478,7 @@ void warmup_uncore(uns proc_id, Addr addr, Flag write) {
     l1_data = (L1_Data*)cache_insert(l1_cache, proc_id, addr, &dummy_line_addr, &repl_line_addr);
     l1_data->proc_id = proc_id;
     l1_data->dirty = write;
+    l1_data->padc_pf = FALSE;
   }
   if (L1_PART_SHADOW_WARMUP)
     cache_part_l1_warmup(proc_id, addr);
@@ -516,6 +546,7 @@ void cmp_warmup(Op* op) {
       dc_data->dirty = is_store;
       dc_data->read_count[0] = is_load;
       dc_data->write_count[0] = is_store;
+      dc_data->padc_pf = FALSE;
     }
   }
 

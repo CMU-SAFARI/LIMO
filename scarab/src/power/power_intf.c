@@ -29,6 +29,7 @@
 #include "power_intf.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "globals/assert.h"
 #include "globals/global_defs.h"
@@ -76,6 +77,13 @@ static const char* model_results_filename = "power_model_results";
 static Value values[POWER_DOMAIN_NUM_ELEMS][POWER_RESULT_NUM_ELEMS];
 static double elapsed_time;  // time elapsed in this interval, seconds
 
+/* Per-interval accounting (power_intf_interval_begin): each core's POWER_* counts at the
+   last interval boundary, indexed [proc_id * NUM_POWER_STATS + stat - POWER_STATS_BEGIN] */
+#define NUM_POWER_STATS (POWER_STATS_END - POWER_STATS_BEGIN + 1)
+static Flag interval_mode = FALSE;
+static Counter* interval_base = NULL;
+static Counter* interval_now = NULL;
+
 /**************************************************************************************/
 /* power_intf_init: */
 
@@ -120,9 +128,78 @@ double power_intf_result(Power_Domain domain, Power_Result result) {
 void power_intf_done(void) {
   if (!POWER_INTF_ON)
     return;
+  if (interval_mode) {
+    /* The tail since the last interval, then the power stats again with their cumulative
+       counts (the model's own dump showed the tail's) */
+    power_intf_interval();
+    dump_power_energy_stats();
+    return;
+  }
   if (GET_TOTAL_STAT_EVENT(0, POWER_TIME) == 0)
     return;
+  /* The model reads every core's dumped power stats (DRAM activity, POWER_TIME), each stat's count
+     since its last dump. A core dumps them when it finishes, so with --exit_cond first_done the cores
+     still running have no file yet: dump theirs first. Only theirs: a dump moves the counts into the
+     totals, so dumping a finished core again would hand the model zeros. With one core, or once every
+     core has finished, nothing changes. */
+  for (uns proc_id = 0; proc_id < NUM_CORES; proc_id++) {
+    if (!sim_done[proc_id])
+      dump_stats(proc_id, TRUE, global_stat_array[proc_id] + POWER_STATS_BEGIN,
+                 ENERGY_STATS_END - POWER_STATS_BEGIN + 1);
+  }
   power_intf_calc();
+}
+
+/**************************************************************************************/
+/* power_intf_interval_begin: */
+
+void power_intf_interval_begin(void) {
+  ASSERTM(0, POWER_INTF_ON, "Per-interval energy needs the power model (--power_intf_on 1)\n");
+  ASSERT(0, !interval_mode);
+  interval_mode = TRUE;
+  interval_base = (Counter*)calloc(NUM_CORES * NUM_POWER_STATS, sizeof(Counter));
+  interval_now = (Counter*)calloc(NUM_CORES * NUM_POWER_STATS, sizeof(Counter));
+  for (uns proc_id = 0; proc_id < NUM_CORES; proc_id++)
+    for (uns i = 0; i < NUM_POWER_STATS; i++)
+      interval_base[proc_id * NUM_POWER_STATS + i] = GET_TOTAL_STAT_EVENT(proc_id, POWER_STATS_BEGIN + i);
+}
+
+/**************************************************************************************/
+/* power_intf_interval: */
+
+double power_intf_interval(void) {
+  ASSERT(0, interval_mode);
+  /* The model reads the POWER_* stats from memory (McPAT's input) and from the dumped
+     power stat file (DRAM activity), both as totals: for the run, each counter shows its
+     difference since the last boundary, and gets its cumulative count back afterwards. */
+  for (uns proc_id = 0; proc_id < NUM_CORES; proc_id++) {
+    for (uns i = 0; i < NUM_POWER_STATS; i++) {
+      Stat* stat = &global_stat_array[proc_id][POWER_STATS_BEGIN + i];
+      ASSERT(proc_id, stat->type != FLOAT_TYPE_STAT);
+      Counter now = stat->count + stat->total_count;
+      Counter base = interval_base[proc_id * NUM_POWER_STATS + i];
+      interval_now[proc_id * NUM_POWER_STATS + i] = now;
+      stat->count = now >= base ? now - base : now; /* now < base: the stats were reset */
+      stat->total_count = 0;
+    }
+  }
+
+  double energy_before = GET_TOTAL_STAT_VALUE(0, ENERGY);
+  if (GET_TOTAL_STAT_EVENT(0, POWER_TIME) > 0) {
+    dump_power_energy_stats();
+    power_intf_calc();
+  }
+  double energy = GET_TOTAL_STAT_VALUE(0, ENERGY) - energy_before;
+
+  for (uns proc_id = 0; proc_id < NUM_CORES; proc_id++) {
+    for (uns i = 0; i < NUM_POWER_STATS; i++) {
+      Stat* stat = &global_stat_array[proc_id][POWER_STATS_BEGIN + i];
+      stat->count = 0;
+      stat->total_count = interval_now[proc_id * NUM_POWER_STATS + i];
+      interval_base[proc_id * NUM_POWER_STATS + i] = interval_now[proc_id * NUM_POWER_STATS + i];
+    }
+  }
+  return energy;
 }
 
 void run_power_model_exec(void) {
@@ -130,8 +207,8 @@ void run_power_model_exec(void) {
   power_print_cacti_cfg_infile();
 
   char cmd[MAX_STR_LENGTH];
-  uns len = sprintf(cmd, "python3 %s/%s %s %d %d %s", BINDIR, POWER_INTF_EXEC, ".", POWER_INTF_ENABLE_SCALING,
-                    DEBUG_POWER_UTILS, FILE_TAG);
+  uns len = sprintf(cmd, "python3 %s/%s %s %d %d %s%s", BINDIR, POWER_INTF_EXEC, ".", POWER_INTF_ENABLE_SCALING,
+                    DEBUG_POWER_UTILS, FILE_TAG, interval_mode ? " > /dev/null" : "");
   ASSERT(0, len < MAX_STR_LENGTH);
 
   int rc = system(cmd);

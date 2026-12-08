@@ -47,6 +47,10 @@ champsim::tracereader get_tracereader_for_type(std::string fname, uint8_t cpu)
     return champsim::tracereader{R<T, champsim::inf_istream<champsim::decomp_tags::bzip2_tag_t>>(cpu, fname)};
   }
 
+  if (bool is_zstd_compressed = (fname.substr(std::size(fname) - 3) == "zst"); is_zstd_compressed) {
+    return champsim::tracereader{R<T, champsim::inf_istream<champsim::decomp_tags::zstd_tag_t>>(cpu, fname)};
+  }
+
   return champsim::tracereader{R<T, std::ifstream>(cpu, fname)};
 }
 } // namespace champsim
@@ -62,6 +66,14 @@ champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, boo
 
   if (is_cloudsuite && !repeat) {
     return champsim::get_tracereader_for_type<champsim::bulk_tracereader, cloudsuite_instr>(fname, cpu);
+  }
+
+  // ".champsim2" marks the 512-byte v2 record (champsim-infra tracer v2/v3).
+  if (bool is_v2 = (fname.find(".champsim2") != std::string::npos); is_v2) {
+    if (repeat) {
+      return champsim::get_tracereader_for_type<repeatable_reader_t, input_instr_v2>(fname, cpu);
+    }
+    return champsim::get_tracereader_for_type<champsim::bulk_tracereader, input_instr_v2>(fname, cpu);
   }
 
   if (!is_cloudsuite && repeat) {

@@ -70,8 +70,16 @@ DEF_PARAM(bus_width_in_bytes             , BUS_WIDTH_IN_BYTES                   
 DEF_PARAM(ramulator_rows                 , RAMULATOR_ROWS                          , uns     , uns    , 65536                , )
 DEF_PARAM(ramulator_cols                 , RAMULATOR_COLS                          , uns     , uns    , 1024                 , )
 
-// Request Scheduling Policy (Ramulator 2 implements FRFCFS only)
+// Request Scheduling Policy: FRFCFS (Ramulator 2's), or the Prefetch-Aware DRAM Controller (Lee et al.,
+// MICRO'08; padc.h) with scheduling and prefetch dropping (PADC) or scheduling only (PADC_APS)
 DEF_PARAM(ramulator_scheduling_policy    , RAMULATOR_SCHEDULING_POLICY             , char*   , string , "FRFCFS"             , )
+// PADC knobs. A prefetch is an MRT_DPRF read no demand has joined. Times are core cycles at
+// CHIP_CYCLE_TIME, so they stay fixed in wall time when DVFS moves the core clock.
+DEF_PARAM(padc_promotion_threshold       , PADC_PROMOTION_THRESHOLD                , float   , float  , 0.85                 , )
+// multiplies the paper's drop thresholds (100/1,500/50,000/100,000 cycles for accuracy
+// in [0,10)/[10,30)/[30,70)/[70,100] percent)
+DEF_PARAM(padc_drop_scale                , PADC_DROP_SCALE                         , float   , float  , 1.0                  , )
+DEF_PARAM(padc_interval                  , PADC_INTERVAL                           , uns     , uns    , 100000               , ) // accuracy interval, in core cycles
 
 // Request Queues
 DEF_PARAM(ramulator_readq_entries        , RAMULATOR_READQ_ENTRIES                 , uns     , uns    , 32                   , ) 

@@ -24,11 +24,12 @@ extern "C" {
 #include "op_pool.h"
 #include "thread.h"
 
+extern "C" void cmp_dump_core_state(uns proc_id);  // cmp_model.c: a wedged core's state (diagnosis)
+
 #define DEBUG(proc_id, args...) _DEBUG(proc_id, DEBUG_DECOUPLED_FE, ##args)
 
 /* Global Variables */
 Decoupled_FE* g_dfe = nullptr;
-static int fwd_progress = 0;
 
 // Per core decoupled frontend
 std::vector<std::vector<std::unique_ptr<Decoupled_FE>>> per_core_dfe;
@@ -498,8 +499,10 @@ void Decoupled_FE::update() {
   if (bp_id == MAIN_BP) {
     fwd_progress++;
     if (fwd_progress >= 1000000) {
-      std::cout << "No forward progress for 1000000 cycles" << std::endl;
-      ASSERT(0, 0);
+      std::cout << "No forward progress for 1000000 cycles on core " << proc_id << std::endl;
+      for (uns p = 0; p < NUM_CORES; p++)
+        cmp_dump_core_state(p);
+      ASSERT(proc_id, 0);
     }
     if (is_off_path_state())
       STAT_EVENT(proc_id, FTQ_CYCLES_OFFPATH);

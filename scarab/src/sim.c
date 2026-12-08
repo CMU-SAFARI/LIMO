@@ -647,6 +647,8 @@ void full_sim() {
   uns8 proc_id;
   Flag all_sim_done = FALSE;
   Flag any_sim_done = FALSE;
+  Flag all_reached_limit = FALSE;                /* --exit_cond slowest_done */
+  static Flag reached_limit_noted[MAX_NUM_PROCS]; /* its "reached inst_limit" line is printed */
 
   /* perform initialization  */
   init_model(WARMUP_MODE);  // make sure this happens before init_op_pool
@@ -709,7 +711,8 @@ void full_sim() {
   /* main loop */
   while (!trigger_fired(sim_limit)) {
     // sim control
-    if ((EXIT_COND == LAST_DONE && all_sim_done) || (EXIT_COND == FIRST_DONE && any_sim_done))
+    if ((EXIT_COND == LAST_DONE && all_sim_done) || (EXIT_COND == FIRST_DONE && any_sim_done) ||
+        (EXIT_COND == SLOWEST_DONE && (all_reached_limit || all_sim_done)))
       break;
     freq_advance_time();
     sim_time = freq_time();
@@ -734,12 +737,25 @@ void full_sim() {
 
     all_sim_done = TRUE;
     any_sim_done = FALSE;
+    all_reached_limit = TRUE;
     for (proc_id = 0; proc_id < NUM_CORES; proc_id++) {
       Flag reachedInstLimit = (INST_LIMIT && (USE_FETCHED_COUNT ? inst_count_fetched[proc_id] >= inst_limit[proc_id]
                                                                 : inst_count[proc_id] >= inst_limit[proc_id]));
       if (SIM_MODEL != DUMB_MODEL && DUMB_CORE_ON && DUMB_CORE == proc_id)
         continue;
-      if (!sim_done[proc_id] && (retired_exit[proc_id] || reachedInstLimit)) {
+      /* --exit_cond slowest_done: a core that reaches inst_limit is not finished: it keeps running,
+         so the others keep competing with it, until every core has reached the limit. Its stats are dumped at
+         the end with everyone's. A core whose trace ends (no --memtrace_replay) finishes as usual. */
+      Flag finish_at_limit = EXIT_COND != SLOWEST_DONE;
+      if (EXIT_COND == SLOWEST_DONE && reachedInstLimit && !sim_done[proc_id] && !reached_limit_noted[proc_id]) {
+        reached_limit_noted[proc_id] = TRUE;
+        fprintf(mystdout, "** Core %d reached inst_limit:    insts:%llu    cycles:%llu    time:%llu  -- keeps running\n",
+                proc_id, (unsigned long long)inst_count[proc_id],
+                (unsigned long long)freq_cycle_count(FREQ_DOMAIN_CORES[proc_id]), (unsigned long long)sim_time);
+        fflush(mystdout);
+      }
+      all_reached_limit &= reachedInstLimit || sim_done[proc_id];
+      if (!sim_done[proc_id] && (retired_exit[proc_id] || (reachedInstLimit && finish_at_limit))) {
         if (model->per_core_done_func)
           model->per_core_done_func(proc_id);
         if (CONFIDENCE_ENABLE) {

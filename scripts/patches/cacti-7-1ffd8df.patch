@@ -1,0 +1,176 @@
+CACTI 7 (HewlettPackard/cacti 1ffd8df, the latest commit) for Scarab's power model,
+which uses it for the DRAM ("main memory") domain. Applied by scripts/setup.sh.
+ - io.cc: zero every input option at construction; a configuration that omits one left
+   it indeterminate, and cacti read many of them (nondeterministic results/crashes)
+ - io.cc: run CACTI-IO only when the input describes the off-chip bus and MemCAD only
+   when it describes a memory system; otherwise they divided by zero (SIGFPE on
+   Scarab's input and on the shipped 2DDRAM_*.cfg / dram.cfg) or crashed
+ - parameter.cc, nuca.cc: find tech_params/ and contention.dat next to the executable,
+   since power_intf.pl runs cacti from the simulation directory
+ - io.cc: print "Voltage (V)", which power_intf.pl parses (Scarab's bin/power/cacti.patch,
+   written for 6.5)
+
+diff --git a/io.cc b/io.cc
+index 3a798aa..5a661e0 100644
+--- a/io.cc
++++ b/io.cc
+@@ -57,15 +57,12 @@ using namespace std;
+ 
+ 
+ InputParameter::InputParameter()
+-:  array_power_gated(false),
+- bitline_floating(false),
+- wl_power_gated(false),
+- cl_power_gated(false),
+- interconect_power_gated(false),
+- power_gating(false),
+- cl_vertical (true)
+ {
+-
++  // Every option a configuration omits starts at 0/false instead of an
++  // indeterminate value that cacti then read (all members are plain values). A 0
++  // also tells cacti_interface to skip CACTI-IO and MemCAD.
++  memset(this, 0, sizeof(*this));
++  cl_vertical = true;
+ }
+ 
+ /* Parses "cache.cfg" file */
+@@ -1289,6 +1286,11 @@ uca_org_t cacti_interface(const string & infile_name)
+ 	
+ 	
+    
++  // CACTI-IO models the off-chip bus only when the input describes one: without
++  // -num_mem_dq, -mem_data_width and -num_clk it divided by zero (e.g. on the
++  // shipped 2DDRAM_*.cfg and dram.cfg). Its results only go to stdout.
++  if (g_ip->num_mem_dq > 0 && g_ip->mem_data_width > 0 && g_ip->num_clk > 0)
++  {
+   IOTechParam iot(g_ip, g_ip->io_type, g_ip->num_mem_dq, g_ip->mem_data_width, g_ip->num_dq,g_ip->dram_dimm, 1,g_ip->bus_freq ); 
+   Extio testextio(&iot);  
+   testextio.extio_area();
+@@ -1296,6 +1298,7 @@ uca_org_t cacti_interface(const string & infile_name)
+   testextio.extio_power_dynamic();
+   testextio.extio_power_phy();
+   testextio.extio_power_term();	   
++  }
+   
+  
+   /*
+@@ -1339,9 +1342,13 @@ uca_org_t cacti_interface(const string & infile_name)
+   output_data_csv(fin_res, infile_name + ".out");
+ 
+ 
+-  // Memcad Optimization
++  // Memcad Optimization, only when the input describes a memory system (it crashed
++  // without -capacity, -num_bobs and -num_channels_per_bob)
++  if (g_ip->capacity > 0 && g_ip->num_bobs > 0 && g_ip->num_channels_per_bob > 0)
++  {
+   MemCadParameters memcad_params(g_ip);
+   solve_memcad(&memcad_params);
++  }
+ 
+ 
+   delete (g_ip);
+@@ -2852,7 +2859,9 @@ void output_UCA(uca_org_t *fr)
+ 	  cout << "    search ports: " <<
+ 	      g_ip->num_search_ports << endl;
+   cout << "    Technology size (nm): " <<
+-    g_ip->F_sz_nm << endl << endl;
++    g_ip->F_sz_nm << endl;
++  cout << "    Voltage (V): " <<
++    g_tp.dram_cell_Vdd << endl << endl;
+ 
+   cout << "    Access time (ns): " << fr->access_time*1e9 << endl;
+   cout << "    Cycle time (ns):  " << fr->cycle_time*1e9 << endl;
+diff --git a/nuca.cc b/nuca.cc
+index 02e44a1..32d490b 100644
+--- a/nuca.cc
++++ b/nuca.cc
+@@ -55,7 +55,7 @@ Nuca::init_cont()
+   FILE *cont;
+   char line[5000];
+   char jk[5000];
+-  cont = fopen("contention.dat", "r");
++  cont = fopen(cacti_data_file("contention.dat").c_str(), "r");
+   if (!cont) {
+     cout << "contention.dat file is missing!\n";
+     exit(0);
+diff --git a/parameter.cc b/parameter.cc
+index 3300b95..1f116ce 100644
+--- a/parameter.cc
++++ b/parameter.cc
+@@ -36,6 +36,7 @@
+ #include <iomanip>
+ 
+ #include "parameter.h"
++#include <unistd.h>
+ #include "area.h"
+ 
+ #include "basic_circuit.h"
+@@ -702,6 +703,19 @@ bool ScalingFactor::isEqual(const ScalingFactor &  scal)
+ 	return true;
+ }
+ 
++// Path of a data file shipped next to the cacti executable (tech_params/,
++// contention.dat), so that cacti can run from any working directory.
++string cacti_data_file(const string & name)
++{
++	char exe[4096];
++	ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
++	if (len <= 0)
++		return name;
++	exe[len] = '\0';
++	string dir(exe);
++	return dir.substr(0, dir.find_last_of('/') + 1) + name;
++}
++
+ void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech_lo, string& in_file_lo, int &tech_hi, string& in_file_hi)
+ {
+ 	if (technology < 181 && technology > 179)
+@@ -795,6 +809,8 @@ void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech
+ 		cout<<"Invalid technology nodes"<<endl;
+ 		exit(0);
+ 	}
++	in_file_lo = cacti_data_file(in_file_lo);
++	in_file_hi = cacti_data_file(in_file_hi);
+ }
+ 
+ 
+@@ -927,6 +943,11 @@ void TechnologyParameter::init(double technology, bool is_tag)
+ 	}
+ 	
+ 	fp = fopen(in_file_lo.c_str(), "r");
++	if (!fp)
++	{
++		cerr << "Cannot open technology file " << in_file_lo << endl;
++		exit(1);
++	}
+ 	dram_cell_I_on = 0;
+ 	dram_cell_Vdd = 0;
+ 	dram_cell_C = 0;
+@@ -1115,6 +1136,11 @@ void TechnologyParameter::init(double technology, bool is_tag)
+ 	
+ 	
+ 	fp = fopen(in_file_hi.c_str(), "r");
++	if (!fp)
++	{
++		cerr << "Cannot open technology file " << in_file_hi << endl;
++		exit(1);
++	}
+ 	
+ 	while(fscanf(fp, "%[^\n]\n", line) != EOF) 
+ 	{
+diff --git a/parameter.h b/parameter.h
+index 2cbd49b..e42efbe 100644
+--- a/parameter.h
++++ b/parameter.h
+@@ -36,6 +36,10 @@
+ 
+ #include "area.h"
+ #include "const.h"
++
++#include <string>
++// Path of a data file shipped next to the cacti executable
++std::string cacti_data_file(const std::string & name);
+ #include "cacti_interface.h"
+ #include "io.h"
+ 

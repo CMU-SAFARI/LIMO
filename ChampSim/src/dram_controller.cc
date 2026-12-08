@@ -23,9 +23,32 @@
 
 #include "deadlock.h"
 #include "instruction.h"
+#include "tuning.h"
 #include "util/bits.h" // for lg2, bitmask
 #include "util/span.h"
 #include "util/units.h"
+
+champsim::padc::settings MEMORY_CONTROLLER::padc_settings{};
+
+namespace
+{
+// The controller the caches' PADC hooks report to; null unless a PADC scheduler runs.
+MEMORY_CONTROLLER* padc_controller = nullptr;
+} // namespace
+
+void champsim::padc::demand_merged(champsim::address addr)
+{
+  if (padc_controller != nullptr) {
+    padc_controller->padc_demand_merged(addr);
+  }
+}
+
+void champsim::padc::prefetch_used(uint32_t cpu)
+{
+  if (padc_controller != nullptr) {
+    padc_controller->padc_prefetch_used(cpu);
+  }
+}
 
 MEMORY_CONTROLLER::MEMORY_CONTROLLER(champsim::chrono::picoseconds dbus_period, champsim::chrono::picoseconds mc_period, std::size_t t_rp, std::size_t t_rcd,
                                      std::size_t t_cas, std::size_t t_ras, champsim::chrono::microseconds refresh_period, std::vector<channel_type*>&& ul,
@@ -96,6 +119,10 @@ long MEMORY_CONTROLLER::operate()
 {
   long progress{0};
 
+  if (padc_state.tracks_accuracy()) {
+    padc_state.roll_intervals(current_time);
+  }
+
   initiate_requests();
 
   for (auto& channel : channels) {
@@ -122,7 +149,7 @@ long DRAM_CHANNEL::operate()
   if (warmup) {
     for (auto& entry : RQ) {
       if (entry.has_value()) {
-        response_type response{entry->address, entry->v_address, entry->data, entry->pf_metadata, entry->instr_depend_on_me};
+        auto response = make_response(entry.value(), entry->data);
         for (auto* ret : entry.value().to_return) {
           ret->push_back(response);
         }
@@ -142,6 +169,7 @@ long DRAM_CHANNEL::operate()
 
   check_write_collision();
   check_read_collision();
+  progress += drop_stale_prefetches();
   progress += finish_dbus_request();
   swap_write_mode();
   progress += schedule_refresh();
@@ -156,8 +184,7 @@ long DRAM_CHANNEL::finish_dbus_request()
   long progress{0};
 
   if (active_request != std::end(bank_request) && active_request->ready_time <= current_time) {
-    response_type response{active_request->pkt->value().address, active_request->pkt->value().v_address, active_request->pkt->value().data,
-                           active_request->pkt->value().pf_metadata, active_request->pkt->value().instr_depend_on_me};
+    auto response = make_response(active_request->pkt->value(), active_request->pkt->value().data);
     for (auto* ret : active_request->pkt->value().to_return) {
       ret->push_back(response);
     }
@@ -331,6 +358,10 @@ std::size_t DRAM_CHANNEL::bankgroup_request_index(champsim::address addr) const
 // Look for queued packets that have not been scheduled
 DRAM_CHANNEL::queue_type::iterator DRAM_CHANNEL::schedule_packet()
 {
+  if (padc != nullptr && !write_mode) {
+    return schedule_ranked_read();
+  }
+
   // Look for queued packets that have not been scheduled
   // prioritize packets that are ready to execute, bank is free
   auto next_schedule = [this](const auto& lhs, const auto& rhs) {
@@ -397,12 +428,41 @@ void MEMORY_CONTROLLER::initialize()
   }
   fmt::print(" Channels: {} Width: {}-bit Data Rate: {} MT/s\n", std::size(channels), champsim::data::bits_per_byte * channel_width.count(),
              1us / (data_bus_period));
+
+  if (padc_settings.kind != champsim::padc::scheduler_kind::baseline) {
+    padc_state.cfg = padc_settings;
+    padc_state.live = padc_settings.initial;
+    padc_state.next_interval = current_time + padc_settings.core_period * padc_settings.interval_cycles;
+    for (auto& chan : channels) {
+      chan.padc = &padc_state;
+    }
+    if (padc_state.tracks_accuracy()) {
+      padc_controller = this;
+      if (champsim::tuning::enabled()) {
+        champsim::tuning::register_knob(
+            "padc", "DRAM", "promotion_threshold", [this] { return padc_state.live.promotion_threshold; },
+            [this](double v) { padc_state.live.promotion_threshold = std::clamp(v, 0.0, 1.0); });
+      }
+    }
+    if (padc_state.drops() && champsim::tuning::enabled()) {
+      champsim::tuning::register_knob(
+          "padc", "DRAM", "drop_scale", [this] { return padc_state.live.drop_scale; }, [this](double v) { padc_state.live.drop_scale = std::max(v, 0.0); });
+    }
+    fmt::print("DRAM scheduler: {}", champsim::padc::scheduler_kind_name(padc_settings.kind));
+    if (padc_state.tracks_accuracy()) {
+      fmt::print(" promotion_threshold: {} drop_scale: {} interval: {} cycles", padc_settings.initial.promotion_threshold, padc_settings.initial.drop_scale,
+                 padc_settings.interval_cycles);
+    }
+    fmt::print("\n");
+  }
 }
 
 void DRAM_CHANNEL::initialize() {}
 
 void MEMORY_CONTROLLER::begin_phase()
 {
+  padc_state.reset_phase_totals();
+
   std::size_t chan_idx = 0;
   for (auto& chan : channels) {
     DRAM_CHANNEL::stats_type new_stats;
@@ -468,8 +528,7 @@ void DRAM_CHANNEL::check_read_collision()
       };
       // write forward
       if (auto wq_it = std::find_if(std::begin(WQ), std::end(WQ), checker); wq_it != std::end(WQ)) {
-        response_type response{rq_it->value().address, rq_it->value().v_address, wq_it->value().data, rq_it->value().pf_metadata,
-                               rq_it->value().instr_depend_on_me};
+        auto response = make_response(rq_it->value(), wq_it->value().data);
         for (auto* ret : rq_it->value().to_return) {
           ret->push_back(response);
         }
@@ -486,6 +545,7 @@ void DRAM_CHANNEL::check_read_collision()
                        std::back_inserter(found->value().instr_depend_on_me));
         std::set_union(std::begin(ret_copy), std::end(ret_copy), std::begin(rq_it->value().to_return), std::end(rq_it->value().to_return),
                        std::back_inserter(found->value().to_return));
+        merge_padc_state(found->value(), rq_it->value());
 
         rq_it->reset();
 
@@ -499,6 +559,7 @@ void DRAM_CHANNEL::check_read_collision()
                        std::back_inserter(found->value().instr_depend_on_me));
         std::set_union(std::begin(ret_copy), std::end(ret_copy), std::begin(rq_it->value().to_return), std::end(rq_it->value().to_return),
                        std::back_inserter(found->value().to_return));
+        merge_padc_state(found->value(), rq_it->value());
 
         rq_it->reset();
       } else {
@@ -524,7 +585,8 @@ void MEMORY_CONTROLLER::initiate_requests()
 }
 
 DRAM_CHANNEL::request_type::request_type(const typename champsim::channel::request_type& req)
-    : pf_metadata(req.pf_metadata), address(req.address), v_address(req.address), data(req.data), instr_depend_on_me(req.instr_depend_on_me)
+    : pf_metadata(req.pf_metadata), address(req.address), v_address(req.address), data(req.data), instr_depend_on_me(req.instr_depend_on_me),
+      is_prefetch(req.type == access_type::PREFETCH), cpu(req.cpu)
 {
   asid[0] = req.asid[0];
   asid[1] = req.asid[1];
@@ -540,8 +602,12 @@ bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::channel* ul
     rq_it->value().forward_checked = false;
     rq_it->value().scheduled = false;
     rq_it->value().ready_time = current_time;
+    rq_it->value().arrival_time = current_time;
     if (packet.response_requested)
       rq_it->value().to_return = {&ul->returned};
+    if (padc_state.tracks_accuracy() && rq_it->value().is_prefetch) {
+      padc_state.count_sent(rq_it->value().cpu);
+    }
 
     return true;
   }
@@ -627,6 +693,137 @@ std::size_t DRAM_ADDRESS_MAPPING::banks() const { return std::size_t{1} << champ
 std::size_t DRAM_ADDRESS_MAPPING::channels() const { return std::size_t{1} << champsim::size(get<SLICER_CHANNEL_IDX>(address_slicer)); }
 std::size_t DRAM_CHANNEL::bank_request_capacity() const { return std::size(bank_request); }
 std::size_t DRAM_CHANNEL::bankgroup_request_capacity() const { return std::size(bankgroup_readytime); };
+
+DRAM_CHANNEL::queue_type::iterator DRAM_CHANNEL::schedule_ranked_read()
+{
+  auto best = std::end(RQ);
+  std::array<bool, 4> best_rank{};
+  for (auto it = std::begin(RQ); it != std::end(RQ); ++it) {
+    if (!it->has_value() || it->value().scheduled) {
+      continue;
+    }
+    // Age and tie-break match schedule_packet()'s default comparator (oldest
+    // ready_time, a tie going to the later slot), so the ranking criteria
+    // are the only difference from the default scheduler.
+    auto rank = schedule_rank(it->value());
+    if (best == std::end(RQ) || rank > best_rank || (rank == best_rank && it->value().ready_time <= best->value().ready_time)) {
+      best = it;
+      best_rank = rank;
+    }
+  }
+  // service_packet() dereferences the result; an entry that is empty or
+  // already scheduled is a no-op there.
+  return best == std::end(RQ) ? std::begin(RQ) : best;
+}
+
+std::array<bool, 4> DRAM_CHANNEL::schedule_rank(const request_type& req) const
+{
+  const auto& bank = bank_request[bank_request_index(req.address)];
+  const bool ready = !bank.valid;
+  const bool row_hit = bank.open_row.has_value() && *bank.open_row == address_mapping.get_row(req.address);
+  if (!padc->tracks_accuracy()) {
+    return {ready, false, row_hit, false};
+  }
+  const bool accurate = padc->accurate(req.cpu);
+  const bool critical = !req.is_prefetch || accurate;
+  const bool urgent = !req.is_prefetch && !accurate;
+  return {ready, critical, row_hit, urgent};
+}
+
+long DRAM_CHANNEL::drop_stale_prefetches()
+{
+  if (padc == nullptr || !padc->drops() || warmup) {
+    return 0;
+  }
+
+  long progress{0};
+  for (auto& entry : RQ) {
+    if (!entry.has_value()) {
+      continue;
+    }
+    auto& req = entry.value();
+    if (!req.is_prefetch || req.scheduled || !req.forward_checked || current_time - req.arrival_time <= padc->drop_threshold(req.cpu)) {
+      continue;
+    }
+    auto response = make_response(req, req.data);
+    response.dropped = true;
+    response.dram_pf_cpu = champsim::padc::no_core;
+    for (auto* ret : req.to_return) {
+      ret->push_back(response);
+    }
+    if (req.cpu != champsim::padc::no_core) {
+      ++padc->core(req.cpu).dropped;
+    }
+    entry.reset();
+    ++progress;
+  }
+  return progress;
+}
+
+auto DRAM_CHANNEL::make_response(const request_type& req, champsim::address data) const -> response_type
+{
+  response_type response{req.address, req.v_address, data, req.pf_metadata, req.instr_depend_on_me};
+  if (padc != nullptr && padc->tracks_accuracy() && req.is_prefetch) {
+    response.dram_pf_cpu = req.cpu;
+  }
+  return response;
+}
+
+void DRAM_CHANNEL::merge_padc_state(request_type& absorber, const request_type& absorbed)
+{
+  absorber.arrival_time = std::min(absorber.arrival_time, absorbed.arrival_time);
+  if (absorber.is_prefetch && !absorbed.is_prefetch) {
+    // A demand found the prefetch still waiting
+    if (padc != nullptr && padc->tracks_accuracy()) {
+      padc->count_promoted(absorber.cpu);
+    }
+    absorber.is_prefetch = false;
+    absorber.cpu = absorbed.cpu;
+  } else if (!absorber.is_prefetch && absorbed.is_prefetch && padc != nullptr && padc->tracks_accuracy()) {
+    padc->count_promoted(absorbed.cpu);
+  }
+}
+
+void MEMORY_CONTROLLER::padc_demand_merged(champsim::address addr)
+{
+  const champsim::block_number block{addr};
+
+  // Still on its way to the request buffer: it enters as a demand
+  for (auto* ul : queues) {
+    for (auto& pkt : ul->PQ) {
+      if (pkt.type == access_type::PREFETCH && champsim::block_number{pkt.address} == block) {
+        pkt.type = access_type::LOAD;
+        padc_state.count_sent(pkt.cpu);
+        padc_state.count_promoted(pkt.cpu);
+      }
+    }
+  }
+
+  for (auto& entry : channels[address_mapping.get_channel(addr)].RQ) {
+    if (entry.has_value() && entry->is_prefetch && champsim::block_number{entry->address} == block) {
+      entry->is_prefetch = false;
+      padc_state.count_promoted(entry->cpu);
+    }
+  }
+}
+
+void MEMORY_CONTROLLER::padc_prefetch_used(uint32_t cpu) { padc_state.count_used(cpu); }
+
+void MEMORY_CONTROLLER::print_padc_stats(std::ostream& os) const
+{
+  if (!padc_state.tracks_accuracy()) {
+    return;
+  }
+  os << fmt::format("PADC ({}) promotion_threshold: {:.4f} drop_scale: {:.4f}\n", champsim::padc::scheduler_kind_name(padc_state.cfg.kind),
+                    padc_state.live.promotion_threshold, padc_state.live.drop_scale);
+  for (std::size_t cpu = 0; cpu < std::size(padc_state.cores); ++cpu) {
+    const auto& c = padc_state.cores[cpu];
+    const double accuracy = c.total_sent > 0 ? static_cast<double>(c.total_used) / static_cast<double>(c.total_sent) : 0.0;
+    const double mean_par = c.intervals > 0 ? c.accuracy_sum / static_cast<double>(c.intervals) : 0.0;
+    os << fmt::format("PADC cpu{} SENT: {} USED: {} ACCURACY: {:.4f} MEAN_INTERVAL_ACCURACY: {:.4f} DROPPED: {} PROMOTED: {}\n", cpu, c.total_sent,
+                      c.total_used, accuracy, mean_par, c.dropped, c.promoted);
+  }
+}
 
 // LCOV_EXCL_START Exclude the following function from LCOV
 void MEMORY_CONTROLLER::print_deadlock()

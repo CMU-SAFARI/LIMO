@@ -276,13 +276,15 @@ sub parse_cacti_dram_output($$)
 
     $values{"DYNAMIC"} *= 1.0e-9; # convert from nJoules to Joules
 
-    my $time = $stats{"POWER_CYCLE"}[0]/$params{"POWER_INTF_REF_CHIP_FREQ"};
+    # The elapsed time (POWER_TIME, femtoseconds), which Scarab multiplies this power by.
+    # Core 0's cycles at the reference clock equal it only while core 0 runs at that
+    # clock, which DVFS and the online tuner change.
+    my $time = $stats{"POWER_TIME"}[0]/1e15;
     if($debug) {
       print("[parse_cacti_dram_output] time:\n");
-      my $num_cycles = $stats{"POWER_CYCLE"}[0];
-      my $core_freq  = $params{"POWER_INTF_REF_CHIP_FREQ"};
+      my $time_fs = $stats{"POWER_TIME"}[0];
 
-      print("$time sec = $num_cycles (cycles) / $core_freq (freq Hz)\n");
+      print("$time sec = $time_fs (POWER_TIME fs) / 1e15\n");
     }
 
     if ($debug) {

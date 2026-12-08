@@ -1,0 +1,58 @@
+McPAT v1.3.0 (HewlettPackard/mcpat 74d4759, the latest release) for Scarab's power model.
+Applied by scripts/setup.sh. The changes:
+ - processor.cc: print "Frequency (MHz)" and "Voltage", which bin/power/power_intf.pl
+   parses (Scarab's bin/power/mcpat.patch, written for v1.0)
+ - cacti/io.cc: non-power-of-2 associativity is a warning, not an error (12-way L1D)
+ - memoryctrl.h: include logic.h (g++ >= 11 no longer provides it transitively)
+ - mcpat.mk: drop -m32
+
+diff --git a/cacti/io.cc b/cacti/io.cc
+--- a/cacti/io.cc
++++ b/cacti/io.cc
+@@ -1502,8 +1502,7 @@
+       A = assoc;
+       if (is_pow2(A) == false)
+       {
+-        cerr << "Associativity must be a power of 2" << endl;
+-        return false;
++        cerr << "Warning: associativity is not a power of 2" << endl;
+       }
+     }
+   }
+diff --git a/mcpat.mk b/mcpat.mk
+--- a/mcpat.mk
++++ b/mcpat.mk
+@@ -22,8 +22,8 @@
+ 
+ #CXXFLAGS = -Wall -Wno-unknown-pragmas -Winline $(DBG) $(OPT) 
+ CXXFLAGS = -Wno-unknown-pragmas $(DBG) $(OPT) 
+-CXX = g++ -m32
+-CC  = gcc -m32
++CXX = g++
++CC  = gcc
+ 
+ VPATH = cacti
+ 
+diff --git a/memoryctrl.h b/memoryctrl.h
+--- a/memoryctrl.h
++++ b/memoryctrl.h
+@@ -39,6 +39,7 @@
+ //#include "Undifferentiated_Core_Area.h"
+ #include <vector>
+ #include "basic_components.h"
++#include "logic.h"
+ 
+ class MCBackend : public Component {
+   public:
+diff --git a/processor.cc b/processor.cc
+--- a/processor.cc
++++ b/processor.cc
+@@ -493,6 +493,8 @@
+     	cout <<endl;
+ 		cout <<"*****************************************************************************************"<<endl;
+ 		cout <<"Processor: "<<endl;
++		cout << indent_str << "Frequency (MHz) = " << XML->sys.core[0].clock_rate << endl;
++		cout << indent_str << "Voltage = " << g_tp.peri_global.Vdd << endl;
+ 		cout << indent_str << "Area = " << area.get_area()*1e-6<< " mm^2" << endl;
+ 		cout << indent_str << "Peak Power = " << power.readOp.dynamic +
+ 			(long_channel? power.readOp.longer_channel_leakage:power.readOp.leakage) + power.readOp.gate_leakage <<" W" << endl;
